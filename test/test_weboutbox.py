@@ -15,17 +15,19 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from mod.weboutbox import WebOutbox
+from mod.weboutbox import WebOutbox, WebPage, PAGE_TIMEOUT, PING_INTERVAL, DATA_READY_REASK
 
 
-class Sockets(object):
-    """Session's side: a list of open pages, each a list of what it was sent."""
-    def __init__(self):
-        self.open = [[]]
+class Socket(object):
+    """A page's websocket, with what it was sent."""
+    def __init__(self, fail=False):
+        self.sent = []
+        self.fail = fail
 
-    def write(self, msg):
-        for ws in self.open:
-            ws.append(msg)
+    def write_message(self, msg):
+        if self.fail:
+            raise IOError("closed")
+        self.sent.append(msg)
 
 
 def outbox():
@@ -79,6 +81,12 @@ class TestWebOutbox(unittest.TestCase):
         box.send("param_set a x 1", True)
         box.flush()
         assert out == ["log 1 line %d" % i for i in range(50, 150)] + ["param_set a x 1"], out
+        # log lines and values keep the order they came in
+        del out[:]
+        for msg in ("param_set a x 2", "log 1 after", "param_set a x 3", "param_set b x 1"):
+            box.send(msg, True)
+        box.flush()
+        assert out == ["param_set a x 3", "log 1 after", "param_set b x 1"], out
         # not held: written through, in order
         box.send("log 1 now", False)
         assert out[-1] == "log 1 now"
@@ -86,11 +94,13 @@ class TestWebOutbox(unittest.TestCase):
     def test_peaks_merged_by_maximum(self):
         box, out = outbox()
         for msg in ("pmdb /graph/p -20.000000", "pmdb /graph/p -30.000000", "pmdb /graph/q -50.000000",
-                    "plugin_cpu_load a 5.000000", "plugin_cpu_load a 3.000000"):
+                    "plugin_cpu_load a 5.000000", "plugin_cpu_load a 3.000000",
+                    "cpu_load a 4.000000", "cpu_load a 2.000000"):
             box.send(msg, True)
         box.flush()
+        # cpu_load is Starless' name for plugin_cpu_load
         assert out == ["pmdb /graph/p -20.000000", "pmdb /graph/q -50.000000",
-                       "plugin_cpu_load a 5.000000"], out
+                       "plugin_cpu_load a 5.000000", "cpu_load a 4.000000"], out
         del out[:]
         for msg in ("pmdb /graph/p -20.000000", "pmdb /graph/p -10.000000",
                     "plugin_cpu_load a 5.000000", "plugin_cpu_load a 7.000000"):
@@ -110,48 +120,11 @@ class TestWebOutbox(unittest.TestCase):
         box.send("param_set a x 1", True)
         box.send("log 1 hi", True)
         box.flush()                     # Session.ws_data_ready, before holding stops
-        assert out == ["log 1 hi", "param_set a x 1"]
+        assert out == ["param_set a x 1", "log 1 hi"]
         box.flush()
         assert len(out) == 2            # written once only
         box.send("param_set a x 2", False)
         assert out[-1] == "param_set a x 2"
-
-    def test_broadcast_from_another_page(self):
-        box, out = outbox()
-        box.send("param_set a x 1", True)
-        box.send("param_set b x 1", True)
-        # the page's own newer value must not be overwritten later by the held one
-        box.before_broadcast("param_set a x 9")
-        box.send("patch_set a 0 urn:p s old", True)
-        box.before_broadcast("patch_set a 1 urn:p s new")
-        assert out == []
-        box.flush()
-        assert out == ["param_set b x 1"]
-        # anything else keeps its order: what is held goes first
-        box.send("param_set c x 1", True)
-        box.before_broadcast("plugin_pos c 10 20")
-        assert out[-1] == "param_set c x 1"
-
-    def test_disconnect_and_reconnect(self):
-        sockets = Sockets()
-        box = WebOutbox(sockets.write)
-        box.send("param_set a x 1", True)
-        box.send("log 1 old", True)
-        old = sockets.open[0]
-        # last page closes: Session clears the outbox, Host.end_session stops holding
-        box.clear()
-        sockets.open = []
-        box.flush()
-        assert old == []
-        # a new page gets the state dump from Host directly, then only what is new
-        sockets.open = [[]]
-        box.send("param_set a x 2", False)
-        assert sockets.open[0] == ["param_set a x 2"]
-        # several pages share one outbox: a flush reaches every page open at that time
-        sockets.open.append([])
-        box.send("param_set a x 3", True)
-        box.flush()
-        assert [ws[-1] for ws in sockets.open] == ["param_set a x 3", "param_set a x 3"]
 
     def test_memory_bounded_while_holding(self):
         box, out = outbox()
@@ -160,7 +133,98 @@ class TestWebOutbox(unittest.TestCase):
             box.send("pmdb /graph/p%d %f" % (i % 4, -i), True)
             box.send("log 1 line %d" % i, True)
         assert out == []
-        assert len(box.held) == 54 and len(box.logs) == 100
+        assert len(box.held) == 54 + 100 and len(box.logs) == 100
+
+    def test_empty_flush_writes_nothing(self):
+        box, out = outbox()
+        box.flush()
+        box.send("add X", True)
+        assert out == ["add X"]
+
+
+class TestWebPage(unittest.TestCase):
+
+    def test_asked_once_until_answered(self):
+        ws = Socket()
+        page = WebPage(ws, 0.0)
+        page.send("param_set a x 1")
+        assert ws.sent == ["param_set a x 1"]
+        page.ask(1, 0.0)
+        page.ask(2, 0.1)                 # still waiting for 1: not asked again
+        page.send("param_set a x 2")
+        page.send("param_set a x 3")
+        assert ws.sent == ["param_set a x 1", "data_ready 1"]
+        assert not page.answered(2)
+        assert page.answered(1)
+        assert ws.sent[-1] == "param_set a x 3"
+        page.ask(3, 0.2)
+        assert ws.sent[-1] == "data_ready 3"
+
+    def test_hidden_holds_until_shown(self):
+        ws = Socket()
+        page = WebPage(ws, 0.0)
+        page.set_hidden(True, 0.0)
+        page.ask(1, 0.0)                 # a hidden page is not asked
+        for i in range(1000):
+            page.send("output_set a meter %d" % i)
+        page.send("add X")               # order kept: nothing held crosses it
+        page.send("param_set a x 9")
+        assert ws.sent == ["output_set a meter 999", "add X"]
+        page.set_hidden(False, 1.0)
+        assert ws.sent[-1] == "param_set a x 9"
+        page.ask(2, 1.0)
+        assert ws.sent[-1] == "data_ready 2"
+
+    def test_hidden_while_asked(self):
+        ws = Socket()
+        page = WebPage(ws, 0.0)
+        page.ask(1, 0.0)
+        page.set_hidden(True, 0.1)
+        page.send("param_set a x 1")
+        # a late answer from the hidden page writes nothing to it
+        assert page.answered(1)
+        assert ws.sent == ["data_ready 1"]
+        # shown again: what it missed
+        page.set_hidden(False, 0.2)
+        assert ws.sent[-1] == "param_set a x 1"
+
+    def test_shown_while_asked_asks_again(self):
+        ws = Socket()
+        page = WebPage(ws, 0.0)
+        page.ask(1, 0.0)
+        page.set_hidden(True, 0.1)
+        page.set_hidden(False, 5.0)
+        assert ws.sent == ["data_ready 1", "data_ready 1"]
+
+    def test_tick_reasks_pings_and_gives_up(self):
+        ws = Socket()
+        page = WebPage(ws, 0.0)
+        page.ask(1, 0.0)
+        assert page.tick(DATA_READY_REASK - 0.1)
+        assert ws.sent == ["data_ready 1"]
+        assert page.tick(DATA_READY_REASK)
+        assert ws.sent == ["data_ready 1", "data_ready 1"]
+        assert page.tick(PING_INTERVAL)
+        assert "ping" in ws.sent
+        page.heard = PING_INTERVAL      # it answered
+        assert page.tick(PING_INTERVAL + PAGE_TIMEOUT - 1)
+        assert not page.tick(PING_INTERVAL + PAGE_TIMEOUT)
+
+    def test_idle_page_is_not_closed(self):
+        # nothing held for it, a client that never answers "ping" stays open
+        page = WebPage(Socket(), 0.0)
+        assert page.tick(PAGE_TIMEOUT * 10)
+
+    def test_failing_socket_only_affects_its_page(self):
+        bad, good = Socket(fail=True), Socket()
+        pages = [WebPage(bad, 0.0), WebPage(good, 0.0)]
+        for page in pages:
+            page.ask(1, 0.0)
+            page.send("param_set a x 1")
+        for page in pages:
+            page.answered(1)
+            page.send("add X")
+        assert good.sent == ["data_ready 1", "param_set a x 1", "add X"]
 
 
 if __name__ == "__main__":
