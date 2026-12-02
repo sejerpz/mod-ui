@@ -1475,6 +1475,8 @@ class ServerWebSocket(websocket.WebSocketHandler):
         yield gen.Task(SESSION.websocket_closed, self)
 
     def on_message(self, message):
+        SESSION.ws_heard(self)
+
         if message == "pong":
             return
 
@@ -1483,7 +1485,11 @@ class ServerWebSocket(websocket.WebSocketHandler):
 
         if cmd == "data_ready":
             counter = int(data[1])
-            SESSION.ws_data_ready(counter)
+            SESSION.ws_data_ready(counter, self)
+            return
+
+        elif cmd == "visibility":
+            SESSION.ws_visibility(data[1] == "hidden", self)
             return
 
         elif cmd == "param_set":

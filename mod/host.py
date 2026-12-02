@@ -435,8 +435,6 @@ class Host(object):
 
         self.web_connected = False
         self.web_data_ready_counter = 0
-        self.web_data_ready_ok = True
-        self.web_data_ready_time = 0
 
         self.alluserpedalboards = None
         self.allfactorypedalboards = None
@@ -1775,7 +1773,6 @@ class Host(object):
 
         self.web_connected = True
         self.web_data_ready_counter = 0
-        self.web_data_ready_ok = True
         self.send_output_data_ready(None, None)
 
         self.alluserpedalboards = []
@@ -1809,9 +1806,6 @@ class Host(object):
         self.userbanks = list_banks(baduserbundles, True, False)
 
         self.web_connected = False
-        if not self.web_data_ready_ok:
-            self.web_data_ready_ok = True
-            self.send_output_data_ready(None, None)
 
         if not self.hmi.initialized:
             # typically initialize_hmi takes care of this but without HMI we need to do it manually
@@ -1851,12 +1845,17 @@ class Host(object):
         ioloop = IOLoop.instance()
 
         if msg == "data_finish":
+            # mod-host is re-armed on the pacing below whether or not the browser has answered:
+            # a hidden or suspended tab answers late or never, and the HMI gets plugin port
+            # changes only through these batches. An answer re-arms it at once too (Session.ws_data_ready).
+            # Each page is asked only when it has answered the previous batch (mod/weboutbox.py WebPage).
             if self.web_connected:
-                self.web_data_ready_ok = False
                 self.web_data_ready_counter += 1
-                self.web_data_ready_time = ioloop.time()
-                self.msg_callback("data_ready %i" % self.web_data_ready_counter)
-                return
+                try:
+                    self.msg_callback("data_ready %i" % self.web_data_ready_counter)
+                except Exception as e:
+                    # a socket that fails must not leave mod-host disarmed
+                    logging.exception(e)
 
             now  = ioloop.time()
             diff = now-self.last_data_finish_msg
@@ -6174,12 +6173,6 @@ _:b%i
     def statstimer_callback(self):
         data = get_jack_data(False)
         self.msg_callback("stats %0.1f %i" % (data['cpuLoad'], data['xruns']))
-
-        # mod-host sends nothing more until a "data_ready" is answered, and an answer can get lost.
-        # Ask again when it takes too long.
-        if self.web_connected and not self.web_data_ready_ok:
-            if IOLoop.instance().time() - self.web_data_ready_time >= 2.0:
-                self.msg_callback("data_ready %i" % self.web_data_ready_counter)
 
     def monitor_cpu_load(self, enable, callback):
         """Subscribe to (or stop) per-plugin CPU reporting for every loaded plugin.

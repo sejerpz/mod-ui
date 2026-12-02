@@ -28,6 +28,22 @@ $('document').ready(function() {
         }
     }
 
+    // A hidden page reads nothing until it is shown again: mod-ui holds its values meanwhile,
+    // the newest of each, and sends them when it is (mod/weboutbox.py)
+    function sendVisibility () {
+        if (ws.readyState === WebSocket.OPEN) {
+            ws.send("visibility " + (document.hidden ? "hidden" : "visible"))
+        }
+    }
+
+    ws.onopen = function () {
+        if (document.hidden) {
+            sendVisibility()
+        }
+    }
+
+    document.addEventListener('visibilitychange', sendVisibility)
+
     ws.onclose = function () {
         desktop && desktop.blockUI()
     }

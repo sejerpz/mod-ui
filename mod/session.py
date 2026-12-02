@@ -13,6 +13,7 @@ from mod.development import FakeHost, FakeHMI
 from mod.hmi import HMI
 from mod.recorder import Recorder, Player
 from mod.screenshot import ScreenshotGenerator
+from mod.weboutbox import WebPage
 from modtools.utils import update_cached_pedalboard_version
 from mod.settings import (LOG,
                           DEV_ENVIRONMENT, DEV_HMI, DEV_HOST,
@@ -74,6 +75,9 @@ class Session(object):
         self.screenshot_needed = False
         self.screenshot_generator = ScreenshotGenerator()
         self.websockets = []
+        # one per socket, see mod/weboutbox.py
+        self.pages = {}
+        self.pages_timer = PeriodicCallback(self.pages_timer_callback, 1000)
 
         # Used in mod-app to know when the current pedalboard changed
         self.pedalboard_changed_callback = lambda ok,bundlepath,title:None
@@ -105,6 +109,8 @@ class Session(object):
     def signal_disconnect(self):
         sockets = self.websockets
         self.websockets = []
+        self.pages = {}
+        self.pages_timer.stop()
         for ws in sockets:
             ws.write_message("stop")
             ws.close()
@@ -242,10 +248,10 @@ class Session(object):
     def websocket_opened(self, ws, callback):
         def ready(_):
             self.websockets.append(ws)
+            self.pages[ws] = WebPage(ws, IOLoop.instance().time())
+            if not self.pages_timer.is_running():
+                self.pages_timer.start()
             self.host.open_connection_if_needed(ws)
-            # a "data_ready" sent before this socket was registered reached nobody, ask again
-            if not self.host.web_data_ready_ok:
-                ws.write_message("data_ready %i" % self.host.web_data_ready_counter)
             callback(True)
 
         # if this is the 1st socket, start ui session
@@ -256,6 +262,11 @@ class Session(object):
 
     # Webbrowser page closed
     def websocket_closed(self, ws, callback):
+        # closed already, by pages_timer_callback or signal_disconnect
+        if self.pages.pop(ws, None) is None:
+            callback(True)
+            return
+
         try:
             self.websockets.remove(ws)
         except ValueError:
@@ -263,6 +274,7 @@ class Session(object):
 
         # if this is the last socket, end ui session
         if len(self.websockets) == 0:
+            self.pages_timer.stop()
             self.host.end_session(callback)
         else:
             callback(True)
@@ -321,10 +333,32 @@ class Session(object):
 
     # Receive data ready, with matching counter value
     # This indicates web browser side is ready to receive more events
-    def ws_data_ready(self, counter):
-        if self.host.web_data_ready_counter == counter:
-            self.host.web_data_ready_ok = True
+    def ws_data_ready(self, counter, ws):
+        page = self.pages.get(ws)
+        if page is not None and page.answered(counter):
+            # mod-host is re-armed on its own pacing anyway (Host.process_read_message_body), sooner here
             self.host.send_output_data_ready(None, None)
+
+    # The page was hidden or shown again (document.visibilitychange)
+    def ws_visibility(self, hidden, ws):
+        page = self.pages.get(ws)
+        if page is not None:
+            page.set_hidden(hidden, IOLoop.instance().time())
+
+    # Anything heard from a page, a "pong" included: it is still reading
+    def ws_heard(self, ws):
+        page = self.pages.get(ws)
+        if page is not None:
+            page.heard = IOLoop.instance().time()
+
+    def pages_timer_callback(self):
+        now = IOLoop.instance().time()
+        for ws, page in list(self.pages.items()):
+            if page.tick(now):
+                continue
+            logging.warning("[session] closing a web page that has said nothing for %d s", now - page.heard)
+            self.websocket_closed(ws, lambda r: None)
+            ws.close()
 
     # Set a plugin parameter
     # We use ":bypass" symbol for on/off state
@@ -450,13 +484,20 @@ class Session(object):
     # Everything after this line is yet to be documented
 
     def msg_callback(self, msg):
-        for ws in self.websockets:
-            ws.write_message(msg)
+        # each page holds what it is not reading, see mod/weboutbox.py
+        if msg.startswith("data_ready "):
+            counter = int(msg.split(" ", 1)[1])
+            now = IOLoop.instance().time()
+            for page in list(self.pages.values()):
+                page.ask(counter, now)
+            return
+        for page in list(self.pages.values()):
+            page.send(msg)
 
     def msg_callback_broadcast(self, msg, ws2):
-        for ws in self.websockets:
+        for ws, page in list(self.pages.items()):
             if ws == ws2: continue
-            ws.write_message(msg)
+            page.send(msg)
 
     def pedalboard_saved(self, bundlepath):
         """A save from the device: what the web UI's own save refreshes besides the files.
