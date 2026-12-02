@@ -434,12 +434,46 @@ JqueryClass('pedalboard', {
         // Hovering a port traces every cable touching it. Delegated rather than bound per
         // jack: jacks come and go with every connection, and a port is what knows all of
         // its cables. Hardware ports carry mod-port too, so they trace as well.
+        // The trace waits for the pointer to rest on the port: a pointer crossing the board
+        // would otherwise dim and relight every cable on its way. With a trace already lit,
+        // another port retraces at once, and leaving waits a moment so that stepping between
+        // neighbouring ports does not blink the whole board.
+        var TRACE_DELAY = 130, UNTRACE_DELAY = 80
+        var traceTimer = null
+
+        var traceSoon = function (port) {
+            clearTimeout(traceTimer)
+            traceTimer = null
+            if (self.hasClass('mod-tracing')) {
+                self.pedalboard('clearTracing')
+                self.pedalboard('traceFrom', port)
+                return
+            }
+            traceTimer = setTimeout(function () {
+                traceTimer = null
+                // the port can have left the board meanwhile (plugin removed, pedalboard loaded)
+                if ($.contains(document.documentElement, port[0])) {
+                    self.pedalboard('traceFrom', port)
+                }
+            }, TRACE_DELAY)
+        }
+        // nothing lit, nothing to clear: a pointer only passing by costs a timer and no more
+        var untraceSoon = function () {
+            clearTimeout(traceTimer)
+            traceTimer = null
+            if (! self.hasClass('mod-tracing')) {
+                return
+            }
+            traceTimer = setTimeout(function () {
+                traceTimer = null
+                self.pedalboard('clearTracing')
+            }, UNTRACE_DELAY)
+        }
+
         self.on('mouseenter', '[mod-port]', function () {
-            self.pedalboard('traceFrom', $(this))
+            traceSoon($(this))
         })
-        self.on('mouseleave', '[mod-port]', function () {
-            self.pedalboard('clearTracing')
-        })
+        self.on('mouseleave', '[mod-port]', untraceSoon)
 
         // What the teleport key will act on. Tracked separately from the tracing hover above, which
         // deliberately ignores ports with nothing connected.
@@ -458,12 +492,10 @@ JqueryClass('pedalboard', {
         self.on('mouseenter', '.mod-teleport', function () {
             var source = $(this).data('sourcePort')
             if (source) {
-                self.pedalboard('traceFrom', source)
+                traceSoon(source)
             }
         })
-        self.on('mouseleave', '.mod-teleport', function () {
-            self.pedalboard('clearTracing')
-        })
+        self.on('mouseleave', '.mod-teleport', untraceSoon)
         self.on('mouseleave', '[mod-role=output-jack]', function () {
             self.data('hoverJack', null)
         })
