@@ -4636,6 +4636,9 @@ class Host(object):
     HMI_WIDGETS_FILE_FORMAT  = "https://github.com/sejerpz/alabs-hmi-widgets#WidgetLayout"
     HMI_WIDGETS_FILE_VERSION = 2
 
+    HMI_LAYOUTS_FILE_FORMAT  = "mod-hmi-layouts"
+    HMI_LAYOUTS_FILE_VERSION = 1
+
     # ALABS_HMI_PixelFormat, as the hardware descriptor names them
     HMI_WIDGET_PIXEL_FORMATS = ('mono1', 'gray4', 'rgb565', 'rgb888')
 
@@ -4843,6 +4846,131 @@ class Host(object):
                     'suggestedPorts': widget.get('suggestedPorts') or [],
                 })
         return available
+
+    def _parse_hmi_layouts(self, data, platform, source):
+        if not isinstance(data, dict):
+            return []
+        if data.get('format') != self.HMI_LAYOUTS_FILE_FORMAT:
+            return []
+        if data.get('version') != self.HMI_LAYOUTS_FILE_VERSION:
+            return []
+
+        raw_layouts = data.get('layouts')
+        if not isinstance(raw_layouts, list):
+            return []
+
+        out = []
+        for idx, entry in enumerate(raw_layouts):
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get('name') or '').strip()
+            if not name:
+                continue
+            devices = entry.get('devices')
+            if not isinstance(devices, list) or len(devices) == 0:
+                devices = ['*']
+            norm_devices = [str(d).lower() for d in devices]
+            exact = bool(platform and platform in norm_devices)
+            if not exact and '*' not in norm_devices:
+                continue
+
+            layout_id = str(entry.get('id') or ('%s-%d' % (source, idx)))
+            item = {
+                'id'         : layout_id,
+                'name'       : name,
+                'description': str(entry.get('description') or ''),
+                'devices'    : norm_devices,
+                'source'     : source,
+                'exactDevice': exact,
+            }
+            if isinstance(entry.get('pages'), list):
+                item['pages'] = entry['pages']
+            if isinstance(entry.get('knobs'), list):
+                item['knobs'] = entry['knobs']
+            if isinstance(entry.get('switches'), list):
+                item['switches'] = entry['switches']
+            if isinstance(entry.get('widgets'), list):
+                item['widgets'] = entry['widgets']
+            if any(k in item for k in ('pages', 'knobs', 'switches', 'widgets')):
+                out.append(item)
+        return out
+
+    def _load_user_hmi_layouts_index(self, platform):
+        """Index optional user-provided layouts in <USER_FILES_DIR>/hmi-layouts/*.json by plugin URI."""
+        by_uri = {}
+        try:
+            from mod.settings import USER_FILES_DIR
+            layouts_dir = os.path.join(USER_FILES_DIR, "hmi-layouts")
+        except Exception:
+            return by_uri
+        if not os.path.isdir(layouts_dir):
+            return by_uri
+
+        try:
+            names = sorted(os.listdir(layouts_dir))
+        except OSError:
+            return by_uri
+
+        for fname in names:
+            if not fname.endswith('.json'):
+                continue
+            fpath = os.path.join(layouts_dir, fname)
+            data = safe_json_load(fpath, dict)
+            plugin_uri = data.get('plugin') or data.get('uri')
+            if not plugin_uri or not isinstance(plugin_uri, str):
+                continue
+            parsed = self._parse_hmi_layouts(data, platform, 'user')
+            if parsed:
+                by_uri.setdefault(plugin_uri, []).extend(parsed)
+        return by_uri
+
+    def hmi_layouts_available(self):
+        """Plugin-declared and user-override HMI layouts for plugins currently on the board."""
+        platform = str((self.descriptor or {}).get('platform') or '').lower()
+        user_by_uri = self._load_user_hmi_layouts_index(platform)
+        layouts_by_instance = {}
+
+        for instance_id, plugin in self.plugins.items():
+            if instance_id == PEDALBOARD_INSTANCE_ID:
+                continue
+            uri = plugin.get('uri')
+            if not uri:
+                continue
+
+            combined = []
+            bundles = []
+            try:
+                info = get_plugin_info(uri)
+                if isinstance(info, dict):
+                    if isinstance(info.get('bundles'), list):
+                        bundles.extend(b for b in info['bundles'] if isinstance(b, str) and b)
+                    elif isinstance(info.get('bundle'), str) and info['bundle']:
+                        bundles.append(info['bundle'])
+                    elif isinstance(info.get('binary'), str) and info['binary']:
+                        bundles.append(os.path.dirname(info['binary']))
+            except Exception:
+                bundles = []
+
+            for bundle in bundles:
+                fpath = os.path.join(bundle, "hmi-layouts.json")
+                if os.path.exists(fpath):
+                    data = safe_json_load(fpath, dict)
+                    combined.extend(self._parse_hmi_layouts(data, platform, 'bundle'))
+
+            if uri in user_by_uri:
+                # User layouts with matching id override bundle layouts
+                user_ids = set(l['id'] for l in user_by_uri[uri])
+                combined = [l for l in combined if l['id'] not in user_ids]
+                combined = list(user_by_uri[uri]) + combined
+
+            if combined:
+                combined.sort(key=lambda l: (0 if l['exactDevice'] else 1, 0 if l['source'] == 'user' else 1))
+                layouts_by_instance[plugin['instance']] = combined
+
+        return {
+            'platform'         : platform,
+            'layoutsByInstance': layouts_by_instance,
+        }
 
     def hmi_widgets_message(self):
         return "hmi_widgets %s" % b64encode(json.dumps(self.hmi_widgets).encode("utf-8")).decode("utf-8")
@@ -6484,6 +6612,330 @@ _:b%i
 
     def unaddress(self, instance, portsymbol, send_hmi, callback):
         self.address(instance, portsymbol, kNullAddressURI, "---", 0.0, 0.0, 0.0, 0, {}, callback, True, send_hmi)
+
+    @gen.coroutine
+    def apply_hmi_bindings(self, bindings, widgets, send_hmi=True):
+        """Atomically replace all HMI bindings (and optionally display widgets) in one pass.
+
+        Non-HMI bindings (MIDI, Control Chain, CV, virtual /bpm) are left untouched.
+        Validates every entry before mutating state, updates in-memory addressings once,
+        and refreshes only the currently visible HMI controls in a single pass.
+        """
+        if not isinstance(bindings, list):
+            raise gen.Return((False, "Invalid bindings payload"))
+
+        if len(bindings) > 0 and send_hmi and not self.hmi.initialized:
+            logging.warning("[host] Cannot address to HMI at this point")
+            raise gen.Return((False, "HMI controller is not initialized"))
+
+        # 1. Validate all requested HMI bindings before mutating anything
+        validated = []
+        seen_ports = set()
+        seen_slots = set()
+        has_pages = bool(self.addressings.addressing_pages)
+        has_subpages = bool(self.addressings.has_hmi_subpages)
+        actuators_by_uri = dict((a['uri'], a) for a in self.addressings.hw_actuators)
+
+        for raw in bindings:
+            if not isinstance(raw, dict):
+                raise gen.Return((False, "Invalid binding entry"))
+            try:
+                instance = str(raw['instance'])
+                portsymbol = str(raw['port'])
+                actuator_uri = str(raw['uri'])
+                label = str(raw.get('label', '---') or '---')
+                minimum = float(raw['minimum'])
+                maximum = float(raw['maximum'])
+                steps = int(raw.get('steps', 33))
+            except (KeyError, TypeError, ValueError):
+                raise gen.Return((False, "Missing or invalid binding fields"))
+
+            if not self.addressings.is_hmi_actuator(actuator_uri) or actuator_uri not in actuators_by_uri:
+                raise gen.Return((False, "Unknown HMI actuator: %s" % actuator_uri))
+
+            try:
+                instance_id = self.mapper.get_id_without_creating(instance)
+            except KeyError:
+                raise gen.Return((False, "Unknown plugin instance: %s" % instance))
+
+            pluginData = self.plugins.get(instance_id, None)
+            if pluginData is None:
+                raise gen.Return((False, "Plugin instance not loaded: %s" % instance))
+
+            if portsymbol == ":bypass" and not is_plugin_bypassable(pluginData['uri']):
+                raise gen.Return((False, "Plugin '%s' has no bypass" % pluginData['uri']))
+
+            port_key = (instance_id, portsymbol)
+            if port_key in seen_ports:
+                raise gen.Return((False, "Duplicate binding for %s/%s" % (instance, portsymbol)))
+            seen_ports.add(port_key)
+
+            existing = pluginData['addressings'].get(portsymbol, None)
+            if existing is not None:
+                existing_type = self.addressings.get_actuator_type(existing['actuator_uri'])
+                if existing_type != Addressings.ADDRESSING_TYPE_HMI:
+                    raise gen.Return((False, "%s/%s is currently bound to a non-HMI control" % (instance, portsymbol)))
+
+            page = raw.get('page', None)
+            subpage = raw.get('subpage', None)
+            if has_pages:
+                if page is None:
+                    raise gen.Return((False, "Missing page for %s/%s" % (instance, portsymbol)))
+                try:
+                    page = int(page)
+                except (TypeError, ValueError):
+                    raise gen.Return((False, "Invalid page for %s/%s" % (instance, portsymbol)))
+                if page < 0 or page >= self.addressings.addressing_pages:
+                    raise gen.Return((False, "Page out of range: %d" % page))
+            else:
+                page = None
+
+            if has_subpages:
+                subpage = 0 if subpage is None else int(subpage)
+                if subpage < 0:
+                    raise gen.Return((False, "Invalid subpage: %d" % subpage))
+            else:
+                subpage = None
+
+            # Slot collision check (expanding group actuators to their member actuators)
+            if has_pages:
+                group_members = self.addressings.get_group_actuators(actuator_uri)
+                act_meta = actuators_by_uri[actuator_uri]
+                act_has_sub = bool(act_meta.get('subpages'))
+                phys_uris = group_members if group_members is not None else [actuator_uri]
+                for phys_uri in phys_uris:
+                    phys_meta = actuators_by_uri.get(phys_uri, {})
+                    if has_subpages and not act_has_sub and phys_meta.get('subpages'):
+                        slot_subs = range(len(phys_meta['subpages']))
+                    elif has_subpages and act_has_sub:
+                        slot_subs = (subpage,)
+                    else:
+                        slot_subs = (0 if has_subpages else None,)
+                    for s in slot_subs:
+                        slot = (phys_uri, page, s)
+                        if slot in seen_slots:
+                            raise gen.Return((False, "Slot collision on %s page %d" % (phys_uri, page + 1)))
+                        seen_slots.add(slot)
+
+            tempo = bool(raw.get('tempo', False))
+            dividers = raw.get('dividers', None)
+            coloured = bool(int(raw.get('coloured', 0) or 0))
+            momentary = int(raw.get('momentary', 0) or 0)
+            value = raw.get('value', None)
+            if value is not None:
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    value = None
+
+            validated.append({
+                'instance': instance,
+                'instance_id': instance_id,
+                'pluginData': pluginData,
+                'port': portsymbol,
+                'actuator_uri': actuator_uri,
+                'label': label,
+                'minimum': minimum,
+                'maximum': maximum,
+                'value': value,
+                'steps': steps,
+                'tempo': tempo,
+                'dividers': dividers,
+                'page': page,
+                'subpage': subpage,
+                'coloured': coloured,
+                'momentary': momentary,
+            })
+
+        def current_shown(phys_uri):
+            if hasattr(self.addressings, 'hmi_shown'):
+                return self.addressings.hmi_shown(phys_uri)
+            entry = self.addressings.hmi_addressings.get(phys_uri)
+            if not entry or not entry['addrs']:
+                return None
+            if has_pages:
+                hw_id = self.addressings.hmi_uri2hw_map[phys_uri]
+                sub = self.addressings.hmi_hwsubpages[hw_id]
+                for a in entry['addrs']:
+                    if a.get('page') == self.addressings.current_page and a.get('subpage') == sub:
+                        return a
+                return None
+            idx = entry['idx']
+            if 0 <= idx < len(entry['addrs']):
+                return entry['addrs'][idx]
+            return entry['addrs'][0]
+
+        def shown_signature(phys_uri):
+            addr = current_shown(phys_uri)
+            if addr is None:
+                return None
+            extra = None
+            if not has_pages:
+                entry = self.addressings.hmi_addressings.get(phys_uri)
+                extra = (len(entry['addrs']), entry['idx']) if entry else None
+            return (
+                addr['instance_id'],
+                addr['port'],
+                addr['label'],
+                addr['minimum'],
+                addr['maximum'],
+                addr['steps'],
+                addr.get('tempo', False),
+                addr.get('dividers', None),
+                addr.get('group', None),
+                bool(addr.get('coloured', False)),
+                int(addr.get('momentary', 0) or 0),
+                addr.get('hmitype', 0),
+                extra,
+            )
+
+        # 2. Snapshot currently shown physical actuators and old HMI bindings
+        physical_uris = [a['uri'] for a in self.addressings.hw_actuators if not a.get('actuator_group')]
+        before_shown = dict((u, shown_signature(u)) for u in physical_uris)
+
+        old_hmi_by_port = {}
+        for inst_id, pdata in list(self.plugins.items()):
+            for psym, addr in list(pdata['addressings'].items()):
+                if self.addressings.get_actuator_type(addr['actuator_uri']) == Addressings.ADDRESSING_TYPE_HMI:
+                    old_hmi_by_port[(inst_id, psym)] = (pdata, addr)
+
+        # 3. Remove all old HMI bindings in memory
+        for (inst_id, psym), (pdata, old_addr) in old_hmi_by_port.items():
+            pdata['addressings'].pop(psym, None)
+            self.addressings.remove(old_addr)
+
+        # 4. Add all new HMI bindings in memory
+        value_updates = []
+        hmi_remaps = []
+        for item in validated:
+            inst_id = item['instance_id']
+            pdata = item['pluginData']
+            portsymbol = item['port']
+            actuator_uri = item['actuator_uri']
+            minimum = item['minimum']
+            maximum = item['maximum']
+            tempo = item['tempo']
+            dividers = item['dividers']
+            momentary = item['momentary']
+
+            try:
+                cur_value = self.addr_task_get_port_value(inst_id, portsymbol)
+            except KeyError:
+                cur_value = item['value'] if item['value'] is not None else minimum
+
+            prev_pair = old_hmi_by_port.get((inst_id, portsymbol))
+            prev_addr = prev_pair[1] if prev_pair is not None else None
+            value = item['value'] if (tempo and item['value'] is not None) else cur_value
+            needs_value_change = False
+
+            if not tempo and portsymbol != ':presets':
+                if value < minimum:
+                    value = minimum
+                    needs_value_change = True
+                elif value > maximum:
+                    value = maximum
+                    needs_value_change = True
+
+            if tempo and (prev_addr is None or not prev_addr.get('tempo') or prev_addr.get('dividers') != dividers):
+                needs_value_change = True
+
+            if momentary in (1, 2):
+                prev_momentary = int(prev_addr.get('momentary', 0) or 0) if prev_addr is not None else 0
+                if prev_addr is None or prev_momentary != momentary:
+                    if portsymbol == ':bypass':
+                        target = maximum if momentary == 1 else minimum
+                    else:
+                        target = minimum if momentary == 1 else maximum
+                    if value != target:
+                        value = target
+                        needs_value_change = True
+
+            group_actuators = self.addressings.get_group_actuators(actuator_uri)
+            if group_actuators is not None:
+                group_addressing = None
+                for group_actuator_uri in group_actuators:
+                    group_addressing = self.addressings.add(
+                        inst_id, pdata['uri'], portsymbol, group_actuator_uri,
+                        item['label'], minimum, maximum, item['steps'], value,
+                        tempo, dividers, item['page'], item['subpage'], actuator_uri,
+                        item['coloured'], momentary, None
+                    )
+                    if group_addressing is not None and not tempo:
+                        hmi_remaps.append((self.addressings.hmi_uri2hw_map[group_actuator_uri], group_addressing))
+                if group_addressing is not None:
+                    stored = group_addressing.copy()
+                    stored['actuator_uri'] = actuator_uri
+                    pdata['addressings'][portsymbol] = stored
+                    if needs_value_change:
+                        hw_id = self.addressings.hmi_uri2hw_map[group_actuators[0]]
+                        value_updates.append((inst_id, portsymbol, value, hw_id))
+            else:
+                addressing = self.addressings.add(
+                    inst_id, pdata['uri'], portsymbol, actuator_uri,
+                    item['label'], minimum, maximum, item['steps'], value,
+                    tempo, dividers, item['page'], item['subpage'], None,
+                    item['coloured'], momentary, None
+                )
+                if addressing is not None:
+                    pdata['addressings'][portsymbol] = addressing
+                    if not tempo:
+                        hmi_remaps.append((self.addressings.hmi_uri2hw_map[actuator_uri], addressing))
+                    if needs_value_change:
+                        hw_id = self.addressings.hmi_uri2hw_map[actuator_uri]
+                        value_updates.append((inst_id, portsymbol, value, hw_id))
+
+        # On non-paged devices (e.g. Duo), ensure each actuator index points at the first item if populated
+        if not has_pages:
+            for phys_uri in physical_uris:
+                entry = self.addressings.hmi_addressings[phys_uri]
+                entry['idx'] = 0 if entry['addrs'] else -1
+
+        self.pedalboard_modified = True
+
+        # 5. Apply any required parameter value updates and LV2 HMI host mappings
+        for inst_id, portsymbol, val, hw_id in value_updates:
+            try:
+                yield gen.Task(self.hmi_or_cc_parameter_set, inst_id, portsymbol, val, hw_id)
+            except Exception as e:
+                logging.exception(e)
+
+        for hw_id, addr_data in hmi_remaps:
+            self.addressings.remap_host_hmi(hw_id, addr_data)
+
+        # 6. Refresh the live HMI once (only actuators whose currently displayed control changed)
+        if send_hmi and self.hmi.initialized:
+            after_shown = dict((u, shown_signature(u)) for u in physical_uris)
+            changed_uris = [u for u in physical_uris if before_shown[u] != after_shown[u]]
+            clear_hw_ids = [self.addressings.hmi_uri2hw_map[u] for u in changed_uris if before_shown[u] is not None]
+            load_uris = [u for u in changed_uris if after_shown[u] is not None]
+
+            if clear_hw_ids:
+                try:
+                    yield gen.Task(self.hmi.control_rm, clear_hw_ids)
+                except Exception as e:
+                    logging.exception(e)
+
+            for phys_uri in load_uris:
+                try:
+                    yield gen.Task(self.addressings.hmi_load_current, phys_uri, send_hmi=True)
+                except Exception as e:
+                    logging.exception(e)
+
+            if has_pages:
+                pages_changed = False
+                for p in range(self.addressings.addressing_pages):
+                    pages_changed |= self.check_available_pages(p)
+                if pages_changed:
+                    try:
+                        yield gen.Task(self.hmi.set_available_pages, self.addressings.get_available_pages())
+                    except Exception as e:
+                        logging.exception(e)
+
+        # 7. Atomically update display widgets if provided
+        if widgets is not None:
+            self.set_hmi_widgets(widgets)
+
+        raise gen.Return((True, None))
 
     def check_available_pages(self, page):
         send_hmi_available_pages = False

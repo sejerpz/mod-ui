@@ -2070,6 +2070,24 @@ class PedalboardHMIWidgets(JsonRequestHandler):
         SESSION.host.set_hmi_widgets(layout)
         self.write(True)
 
+class PedalboardHMILayouts(JsonRequestHandler):
+    def get(self):
+        self.write(SESSION.host.hmi_layouts_available())
+
+class PedalboardBindingsApply(JsonRequestHandler):
+    @gen.coroutine
+    def post(self):
+        try:
+            data = json.loads(self.request.body.decode("utf-8", errors="ignore"))
+        except ValueError:
+            self.write({'ok': False, 'error': 'Invalid JSON'})
+            return
+
+        bindings = data.get('bindings', None)
+        widgets  = data.get('widgets', None)
+        ok, err = yield SESSION.host.apply_hmi_bindings(bindings, widgets)
+        self.write({'ok': bool(ok), 'error': err})
+
 class PedalboardPluginMap(TimelessRequestHandler):
     """Display list of the live plugin graph, for the HMI to draw itself.
 
@@ -3322,6 +3340,8 @@ application = web.Application(
             (r"/pedalboard/save", PedalboardSave),
             (r"/pedalboard/teleports/?", PedalboardTeleports),
             (r"/pedalboard/hmi-widgets/?", PedalboardHMIWidgets),
+            (r"/pedalboard/hmi-layouts/?", PedalboardHMILayouts),
+            (r"/pedalboard/bindings/apply/?", PedalboardBindingsApply),
             (r"/pedalboard/pack_bundle/?", PedalboardPackBundle),
             (r"/pedalboard/load_bundle/", PedalboardLoadBundle),
             (r"/pedalboard/load_remote/*(/[A-Za-z0-9_/]+[^/])/?", PedalboardLoadRemote),
