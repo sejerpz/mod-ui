@@ -2064,6 +2064,10 @@ class PedalboardHMIWidgets(JsonRequestHandler):
         SESSION.host.set_hmi_widgets(layout)
         self.write(True)
 
+class PedalboardHMILayouts(JsonRequestHandler):
+    def get(self):
+        self.write(SESSION.host.hmi_layouts_available())
+
 class PedalboardBindingsApply(JsonRequestHandler):
     @gen.coroutine
     def post(self):
@@ -3330,6 +3334,7 @@ application = web.Application(
             (r"/pedalboard/save", PedalboardSave),
             (r"/pedalboard/teleports/?", PedalboardTeleports),
             (r"/pedalboard/hmi-widgets/?", PedalboardHMIWidgets),
+            (r"/pedalboard/hmi-layouts/?", PedalboardHMILayouts),
             (r"/pedalboard/bindings/apply/?", PedalboardBindingsApply),
             (r"/pedalboard/pack_bundle/?", PedalboardPackBundle),
             (r"/pedalboard/load_bundle/", PedalboardLoadBundle),

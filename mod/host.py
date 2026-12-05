@@ -4637,6 +4637,9 @@ class Host(object):
     HMI_WIDGETS_FILE_FORMAT  = "https://github.com/sejerpz/alabs-hmi-widgets#WidgetLayout"
     HMI_WIDGETS_FILE_VERSION = 2
 
+    HMI_LAYOUTS_FILE_FORMAT  = "mod-hmi-layouts"
+    HMI_LAYOUTS_FILE_VERSION = 1
+
     # ALABS_HMI_PixelFormat, as the hardware descriptor names them
     HMI_WIDGET_PIXEL_FORMATS = ('mono1', 'gray4', 'rgb565', 'rgb888')
 
@@ -4844,6 +4847,131 @@ class Host(object):
                     'suggestedPorts': widget.get('suggestedPorts') or [],
                 })
         return available
+
+    def _parse_hmi_layouts(self, data, platform, source):
+        if not isinstance(data, dict):
+            return []
+        if data.get('format') != self.HMI_LAYOUTS_FILE_FORMAT:
+            return []
+        if data.get('version') != self.HMI_LAYOUTS_FILE_VERSION:
+            return []
+
+        raw_layouts = data.get('layouts')
+        if not isinstance(raw_layouts, list):
+            return []
+
+        out = []
+        for idx, entry in enumerate(raw_layouts):
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get('name') or '').strip()
+            if not name:
+                continue
+            devices = entry.get('devices')
+            if not isinstance(devices, list) or len(devices) == 0:
+                devices = ['*']
+            norm_devices = [str(d).lower() for d in devices]
+            exact = bool(platform and platform in norm_devices)
+            if not exact and '*' not in norm_devices:
+                continue
+
+            layout_id = str(entry.get('id') or ('%s-%d' % (source, idx)))
+            item = {
+                'id'         : layout_id,
+                'name'       : name,
+                'description': str(entry.get('description') or ''),
+                'devices'    : norm_devices,
+                'source'     : source,
+                'exactDevice': exact,
+            }
+            if isinstance(entry.get('pages'), list):
+                item['pages'] = entry['pages']
+            if isinstance(entry.get('knobs'), list):
+                item['knobs'] = entry['knobs']
+            if isinstance(entry.get('switches'), list):
+                item['switches'] = entry['switches']
+            if isinstance(entry.get('widgets'), list):
+                item['widgets'] = entry['widgets']
+            if any(k in item for k in ('pages', 'knobs', 'switches', 'widgets')):
+                out.append(item)
+        return out
+
+    def _load_user_hmi_layouts_index(self, platform):
+        """Index optional user-provided layouts in <USER_FILES_DIR>/hmi-layouts/*.json by plugin URI."""
+        by_uri = {}
+        try:
+            from mod.settings import USER_FILES_DIR
+            layouts_dir = os.path.join(USER_FILES_DIR, "hmi-layouts")
+        except Exception:
+            return by_uri
+        if not os.path.isdir(layouts_dir):
+            return by_uri
+
+        try:
+            names = sorted(os.listdir(layouts_dir))
+        except OSError:
+            return by_uri
+
+        for fname in names:
+            if not fname.endswith('.json'):
+                continue
+            fpath = os.path.join(layouts_dir, fname)
+            data = safe_json_load(fpath, dict)
+            plugin_uri = data.get('plugin') or data.get('uri')
+            if not plugin_uri or not isinstance(plugin_uri, str):
+                continue
+            parsed = self._parse_hmi_layouts(data, platform, 'user')
+            if parsed:
+                by_uri.setdefault(plugin_uri, []).extend(parsed)
+        return by_uri
+
+    def hmi_layouts_available(self):
+        """Plugin-declared and user-override HMI layouts for plugins currently on the board."""
+        platform = str((self.descriptor or {}).get('platform') or '').lower()
+        user_by_uri = self._load_user_hmi_layouts_index(platform)
+        layouts_by_instance = {}
+
+        for instance_id, plugin in self.plugins.items():
+            if instance_id == PEDALBOARD_INSTANCE_ID:
+                continue
+            uri = plugin.get('uri')
+            if not uri:
+                continue
+
+            combined = []
+            bundles = []
+            try:
+                info = get_plugin_info(uri)
+                if isinstance(info, dict):
+                    if isinstance(info.get('bundles'), list):
+                        bundles.extend(b for b in info['bundles'] if isinstance(b, str) and b)
+                    elif isinstance(info.get('bundle'), str) and info['bundle']:
+                        bundles.append(info['bundle'])
+                    elif isinstance(info.get('binary'), str) and info['binary']:
+                        bundles.append(os.path.dirname(info['binary']))
+            except Exception:
+                bundles = []
+
+            for bundle in bundles:
+                fpath = os.path.join(bundle, "hmi-layouts.json")
+                if os.path.exists(fpath):
+                    data = safe_json_load(fpath, dict)
+                    combined.extend(self._parse_hmi_layouts(data, platform, 'bundle'))
+
+            if uri in user_by_uri:
+                # User layouts with matching id override bundle layouts
+                user_ids = set(l['id'] for l in user_by_uri[uri])
+                combined = [l for l in combined if l['id'] not in user_ids]
+                combined = list(user_by_uri[uri]) + combined
+
+            if combined:
+                combined.sort(key=lambda l: (0 if l['exactDevice'] else 1, 0 if l['source'] == 'user' else 1))
+                layouts_by_instance[plugin['instance']] = combined
+
+        return {
+            'platform'         : platform,
+            'layoutsByInstance': layouts_by_instance,
+        }
 
     def hmi_widgets_message(self):
         return "hmi_widgets %s" % b64encode(json.dumps(self.hmi_widgets).encode("utf-8")).decode("utf-8")
@@ -6644,9 +6772,14 @@ _:b%i
                 return entry['addrs'][idx]
             return entry['addrs'][0]
 
-        def shown_signature(addr):
+        def shown_signature(phys_uri):
+            addr = current_shown(phys_uri)
             if addr is None:
                 return None
+            extra = None
+            if not has_pages:
+                entry = self.addressings.hmi_addressings.get(phys_uri)
+                extra = (len(entry['addrs']), entry['idx']) if entry else None
             return (
                 addr['instance_id'],
                 addr['port'],
@@ -6660,11 +6793,12 @@ _:b%i
                 bool(addr.get('coloured', False)),
                 int(addr.get('momentary', 0) or 0),
                 addr.get('hmitype', 0),
+                extra,
             )
 
         # 2. Snapshot currently shown physical actuators and old HMI bindings
         physical_uris = [a['uri'] for a in self.addressings.hw_actuators if not a.get('actuator_group')]
-        before_shown = dict((u, shown_signature(current_shown(u))) for u in physical_uris)
+        before_shown = dict((u, shown_signature(u)) for u in physical_uris)
 
         old_hmi_by_port = {}
         for inst_id, pdata in list(self.plugins.items()):
@@ -6777,7 +6911,7 @@ _:b%i
 
         # 6. Refresh the live HMI once (only actuators whose currently displayed control changed)
         if send_hmi and self.hmi.initialized:
-            after_shown = dict((u, shown_signature(current_shown(u))) for u in physical_uris)
+            after_shown = dict((u, shown_signature(u)) for u in physical_uris)
             changed_uris = [u for u in physical_uris if before_shown[u] != after_shown[u]]
             clear_hw_ids = [self.addressings.hmi_uri2hw_map[u] for u in changed_uris if before_shown[u] is not None]
             load_uris = [u for u in changed_uris if after_shown[u] is not None]

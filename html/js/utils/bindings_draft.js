@@ -766,13 +766,59 @@ var BindingsDraft = (function () {
         return { ok: true, state: next }
     }
 
-    function clearPage(state, page) {
+    function clearPage(state, page, includeWidgets) {
         if (state.pages <= 0) return { ok: false, reason: 'Device has no pages' }
         var next = cloneState(state)
-        var before = next.bindings.length
+        var beforeB = next.bindings.length
         next.bindings = next.bindings.filter(function (b) { return b.page !== page })
-        if (next.bindings.length === before) {
-            return { ok: false, reason: 'Page has no bindings' }
+        var beforeW = next.widgets ? next.widgets.length : 0
+        if (includeWidgets !== false && next.widgets) {
+            next.widgets = next.widgets.filter(function (w) { return w.page !== page })
+        }
+        var afterW = next.widgets ? next.widgets.length : 0
+        if (next.bindings.length === beforeB && afterW === beforeW) {
+            return { ok: false, reason: 'Page is already empty' }
+        }
+        return { ok: true, state: next }
+    }
+
+    function deletePage(state, atPage, moveWidgets) {
+        if (state.pages <= 0) return { ok: false, reason: 'Device has no pages' }
+        if (atPage < 0 || atPage >= state.pages) return { ok: false, reason: 'Invalid page index' }
+
+        var hasAnythingAtOrAfter = false
+        for (var i = 0; i < state.bindings.length; i++) {
+            if (state.bindings[i].page >= atPage) {
+                hasAnythingAtOrAfter = true
+                break
+            }
+        }
+        if (!hasAnythingAtOrAfter && moveWidgets !== false && state.widgets) {
+            for (var w = 0; w < state.widgets.length; w++) {
+                if (state.widgets[w].page >= atPage) {
+                    hasAnythingAtOrAfter = true
+                    break
+                }
+            }
+        }
+        if (!hasAnythingAtOrAfter) {
+            return { ok: false, reason: 'Nothing to delete or shift' }
+        }
+
+        var next = cloneState(state)
+        next.bindings = next.bindings.filter(function (b) { return b.page !== atPage })
+        for (var j = 0; j < next.bindings.length; j++) {
+            if (next.bindings[j].page > atPage) {
+                next.bindings[j].page -= 1
+            }
+        }
+        if (moveWidgets !== false && next.widgets) {
+            next.widgets = next.widgets.filter(function (wid) { return wid.page !== atPage })
+            for (var k = 0; k < next.widgets.length; k++) {
+                if (next.widgets[k].page > atPage) {
+                    next.widgets[k].page -= 1
+                }
+            }
         }
         return { ok: true, state: next }
     }
@@ -875,20 +921,27 @@ var BindingsDraft = (function () {
         return { ok: true, state: next }
     }
 
-    function clearSubpage(state, page, subpage) {
+    function clearSubpage(state, page, subpage, includeWidgets) {
         if (!state.pages || !state.hasSubpages) {
             return { ok: false, reason: 'Device has no subpages' }
         }
         var next = cloneState(state)
-        var before = next.bindings.length
+        var beforeB = next.bindings.length
         next.bindings = next.bindings.filter(function (b) {
             if (b.page !== page) return true
             var act = next.actuatorsByUri[b.uri]
             if (!actuatorHasSubpages(act)) return true
             return b.subpage !== subpage
         })
-        if (next.bindings.length === before) {
-            return { ok: false, reason: 'Subpage has no bindings' }
+        var beforeW = next.widgets ? next.widgets.length : 0
+        if (includeWidgets !== false && next.widgets) {
+            next.widgets = next.widgets.filter(function (w) {
+                return !(w.page === page && w.subpage === subpage)
+            })
+        }
+        var afterW = next.widgets ? next.widgets.length : 0
+        if (next.bindings.length === beforeB && afterW === beforeW) {
+            return { ok: false, reason: 'Subpage is already empty' }
         }
         return { ok: true, state: next }
     }
@@ -908,6 +961,112 @@ var BindingsDraft = (function () {
         var item = next.bindings.splice(fromIdx, 1)[0]
         next.bindings.splice(toIdx, 0, item)
         return { ok: true, state: next }
+    }
+
+    // --- Display Widget Draft Helpers -----------------------------------------------------------
+
+    function widgetAreaById(areas, id) {
+        for (var i = 0; i < (areas || []).length; i++) {
+            if (areas[i].id === id) return areas[i]
+        }
+        return null
+    }
+
+    function widgetAreaSharesCell(a, b) {
+        if (!a || !b || !a.cells || !b.cells) return false
+        for (var i = 0; i < a.cells.length; i++) {
+            if (b.cells.indexOf(a.cells[i]) >= 0) return true
+        }
+        return false
+    }
+
+    function widgetsOverlapEntries(a, b, areas) {
+        if (a.page !== b.page) return false
+        var areaA = widgetAreaById(areas, a.area)
+        var areaB = widgetAreaById(areas, b.area)
+        if (!areaA || !areaB || !widgetAreaSharesCell(areaA, areaB)) return false
+        var subA = (a.subpage === undefined || a.subpage === null) ? null : a.subpage
+        var subB = (b.subpage === undefined || b.subpage === null) ? null : b.subpage
+        return subA === null || subB === null || subA === subB
+    }
+
+    function placeWidget(state, entry, areas, options) {
+        options = options || {}
+        if (!state.widgets) return { ok: false, reason: 'Device has no display widget areas' }
+        var area = widgetAreaById(areas, entry.area)
+        if (!area) return { ok: false, reason: 'Unknown display area' }
+
+        var clean = {
+            page: toInt(entry.page, 0),
+            area: area.id,
+            instance: String(entry.instance),
+            symbol: String(entry.symbol),
+        }
+        if (area.subpages) {
+            clean.subpage = toInt(entry.subpage, 0)
+        }
+
+        var next = cloneState(state)
+        // Optionally remove previous placements of this same widget when moving/re-placing
+        if (options.dedupe) {
+            next.widgets = next.widgets.filter(function (w) {
+                return !(w.instance === clean.instance && w.symbol === clean.symbol)
+            })
+        }
+        // Remove any existing widgets that overlap the new placement
+        next.widgets = next.widgets.filter(function (w) {
+            return !widgetsOverlapEntries(w, clean, areas)
+        })
+        next.widgets.push(clean)
+        return { ok: true, state: next, widget: clean }
+    }
+
+    function removeWidget(state, match) {
+        if (!state.widgets) return { ok: false, reason: 'No display widgets' }
+        var next = cloneState(state)
+        var before = next.widgets.length
+        next.widgets = next.widgets.filter(function (w) {
+            var samePage = w.page === match.page
+            var sameArea = w.area === match.area
+            var wSub = (w.subpage === undefined || w.subpage === null) ? null : w.subpage
+            var mSub = (match.subpage === undefined || match.subpage === null) ? null : match.subpage
+            var sameSub = wSub === mSub
+            var sameSym = !match.symbol || (w.symbol === match.symbol && w.instance === match.instance)
+            return !(samePage && sameArea && sameSub && sameSym)
+        })
+        if (next.widgets.length === before) {
+            return { ok: false, reason: 'Widget not found' }
+        }
+        return { ok: true, state: next }
+    }
+
+    function moveWidgetToSubpage(state, fromWidget, toPage, toSubpage, areas) {
+        if (!state.widgets) return { ok: false, reason: 'No display widgets' }
+        var area = widgetAreaById(areas, fromWidget.area)
+        if (!area) return { ok: false, reason: 'Unknown display area' }
+        var next = cloneState(state)
+        // Remove the source widget first
+        var fSub = (fromWidget.subpage === undefined || fromWidget.subpage === null) ? null : fromWidget.subpage
+        next.widgets = next.widgets.filter(function (w) {
+            var wSub = (w.subpage === undefined || w.subpage === null) ? null : w.subpage
+            return !(w.page === fromWidget.page && w.area === fromWidget.area && wSub === fSub &&
+                     w.instance === fromWidget.instance && w.symbol === fromWidget.symbol)
+        })
+        var target = {
+            page: toInt(toPage, 0),
+            area: area.id,
+            instance: fromWidget.instance,
+            symbol: fromWidget.symbol,
+        }
+        if (area.subpages) {
+            target.subpage = toInt(toSubpage, 0)
+        }
+        // Clear anything overlapping at the destination
+        next.widgets = next.widgets.filter(function (w) {
+            return !widgetsOverlapEntries(w, target, areas)
+        })
+        next.widgets.push(target)
+        return { ok: true, state: next, widget: target }
     }
 
     function bindingSettingsEqual(a, b) {
@@ -1057,10 +1216,14 @@ var BindingsDraft = (function () {
         pageIsEmpty: pageIsEmpty,
         insertEmptyPage: insertEmptyPage,
         clearPage: clearPage,
+        deletePage: deletePage,
         swapSubpages: swapSubpages,
         moveSubpage: moveSubpage,
         clearSubpage: clearSubpage,
         reorderActuatorBinding: reorderActuatorBinding,
+        placeWidget: placeWidget,
+        removeWidget: removeWidget,
+        moveWidgetToSubpage: moveWidgetToSubpage,
         computeDiff: computeDiff,
         createHistory: createHistory,
     }

@@ -24,6 +24,7 @@ function BindingsManager(options) {
     var activeTab = 'device'       // 'device' | 'midi' | 'cc' | 'cv'
     var history = null             // Draft.createHistory(...)
     var selectedKey = null         // selected HMI binding key
+    var selectedDisplay = null     // { page, subpage, displayId? } when editing a display screen in Inspector
     var selectedExtKey = null      // selected MIDI/CC/CV binding key
     var searchQuery = ''
     var unboundOnly = false
@@ -34,10 +35,18 @@ function BindingsManager(options) {
     var activeMenu = null
     var peekOverlay = null
     var applying = false
+    var widgetInfo = { areas: [], available: [], displays: [] }
+    var layoutsByInstance = {}
 
     var EYE_SVG = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
         '<path d="M1.5 10s3.2-5.5 8.5-5.5S18.5 10 18.5 10s-3.2 5.5-8.5 5.5S1.5 10 1.5 10z"/>' +
         '<circle cx="10" cy="10" r="2.5"/></svg>'
+
+    var AUTO_SVG = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M11 2L4.5 11h5l-1 7L15.5 9h-5l.5-7z"/></svg>'
+
+    var SCREEN_SVG = '<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+        '<rect x="2" y="3.5" width="16" height="10.5" rx="1.8"/><path d="M6.5 17h7M10 14v3"/></svg>'
 
     // Cached catalog of pedalboard parameters: { groups: [...], byKey: { key: param } }
     var catalog = { groups: [], byKey: {} }
@@ -582,15 +591,26 @@ function BindingsManager(options) {
                 var metaText = boundInGroup > 0 ? (boundInGroup + ' / ' + matching.length) : String(matching.length)
                 var hdrRight = $('<div class="bm-plugin-header-right"></div>')
                 if (grp.id !== '/pedalboard') {
-                    ;(function (gid, glabel) {
+                    ;(function (groupObj) {
+                        var pluginLayouts = layoutsByInstance[groupObj.id] || []
+                        var autoBtn = $('<button type="button" class="bm-auto-btn"></button>')
+                            .toggleClass('has-layouts', pluginLayouts.length > 0)
+                            .attr('title', pluginLayouts.length > 0
+                                ? ('Auto-assign (' + pluginLayouts.length + ' plugin layout' + (pluginLayouts.length > 1 ? 's' : '') + ' available)')
+                                : 'Auto-assign plugin bindings & display widgets')
+                            .html(AUTO_SVG)
+                            .click(function (e) {
+                                e.stopPropagation()
+                                openAutoAssignPopover(e.currentTarget, state, groupObj)
+                            })
                         var eyeBtn = $('<button type="button" class="bm-peek-btn" title="Locate plugin on pedalboard"></button>')
                             .html(EYE_SVG)
                             .click(function (e) {
                                 e.stopPropagation()
-                                peekPlugin(gid, glabel)
+                                peekPlugin(groupObj.id, groupObj.label)
                             })
-                        hdrRight.append(eyeBtn)
-                    })(grp.id, grp.label)
+                        hdrRight.append(autoBtn, eyeBtn)
+                    })(grp)
                 }
                 hdrRight.append($('<span class="bm-plugin-header-meta"></span>').text(metaText).attr('title', boundInGroup + ' bound of ' + matching.length + ' parameters'))
                 var hdr = $('<div class="bm-plugin-header"></div>')
@@ -605,6 +625,60 @@ function BindingsManager(options) {
                 grpEl.append(hdr)
 
                 if (!collapsed) {
+                    // Show this plugin's HMI Display Widgets at the top of its expanded group (draggable onto any subpage!)
+                    var pluginDecls = (widgetInfo.available || []).filter(function (w) { return w.instance === grp.id })
+                    for (var wdIdx = 0; wdIdx < pluginDecls.length; wdIdx++) {
+                        ;(function (wDecl) {
+                            var placedList = (state.widgets || []).filter(function (pw) {
+                                return pw.instance === wDecl.instance && pw.symbol === wDecl.symbol
+                            })
+                            if (unboundOnly && placedList.length > 0) return
+                            if (q && !pluginMatch && (wDecl.name || wDecl.symbol).toLowerCase().indexOf(q) < 0) return
+
+                            var wRow = $('<div class="bm-param-row bm-widget-row" draggable="true"></div>')
+                            wRow.append('<span class="bm-grip">⋮⋮</span>')
+                            wRow.append($('<span class="bm-param-name"></span>').text(wDecl.name || wDecl.symbol)
+                                .attr('title', 'Drag onto any subpage to place display widget'))
+                            wRow.append('<span class="bm-param-kind display-kind">DISPLAY</span>')
+
+                            if (placedList.length > 0) {
+                                var firstP = placedList[0]
+                                var romans = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII']
+                                var locTxt = 'P' + (firstP.page + 1) + (firstP.subpage != null ? ('·' + (romans[firstP.subpage] || (firstP.subpage + 1))) : '')
+                                wRow.append($('<span class="bm-param-loc"></span>').text(locTxt)
+                                    .attr('title', 'Click to edit this display screen')
+                                    .click(function (e) {
+                                        e.stopPropagation()
+                                        selectedKey = null
+                                        selectedDisplay = { page: firstP.page, subpage: firstP.subpage != null ? firstP.subpage : 0 }
+                                        render()
+                                    }))
+                            }
+
+                            wRow[0].addEventListener('dragstart', function (e) {
+                                closeFloating()
+                                dragPayload = { kind: 'widget-decl', widget: wDecl }
+                                e.dataTransfer.effectAllowed = 'move'
+                                try { e.dataTransfer.setData('text/plain', 'widget:' + wDecl.instance + ':' + wDecl.symbol) } catch (err) {}
+                            })
+                            wRow[0].addEventListener('dragend', clearDragHighlights)
+
+                            wRow.click(function () {
+                                if (placedList.length > 0) {
+                                    selectedKey = null
+                                    selectedDisplay = { page: placedList[0].page, subpage: placedList[0].subpage != null ? placedList[0].subpage : 0 }
+                                    render()
+                                } else {
+                                    selectedKey = null
+                                    selectedDisplay = { page: 0, subpage: 0 }
+                                    render()
+                                }
+                            })
+
+                            grpEl.append(wRow)
+                        })(pluginDecls[wdIdx])
+                    }
+
                     for (var m = 0; m < matching.length; m++) {
                         (function (entry) {
                             var prm = entry.param
@@ -757,9 +831,30 @@ function BindingsManager(options) {
                 var badges = $('<div class="bm-page-badges"></div>')
                 badges.append($('<span class="bm-page-count"></span>').text(pageBindings.length))
                 if (pageWidgets.length > 0) {
-                    badges.append($('<span class="bm-widget-badge"></span>')
-                        .text('Display ' + pageWidgets.length)
-                        .attr('title', pageWidgets.length + ' display widget(s) on this page — will move automatically with page swaps/reorders'))
+                    var isPageDispSel = selectedDisplay && selectedDisplay.page === pageIdx
+                    badges.append($('<button type="button" class="bm-widget-badge"></button>')
+                        .toggleClass('active', !!isPageDispSel)
+                        .html(SCREEN_SVG + '<span>' + pageWidgets.length + '</span>')
+                        .attr('title', 'Click to edit display screen · ' + describeWidgetsList(pageWidgets))
+                        .click(function (e) {
+                            e.stopPropagation()
+                            selectedKey = null
+                            var firstSub = pageWidgets[0].subpage != null ? pageWidgets[0].subpage : 0
+                            selectedDisplay = { page: pageIdx, subpage: firstSub }
+                            render()
+                        }))
+                } else if (!state.hasSubpages && widgetInfo.areas && widgetInfo.areas.length > 0) {
+                    // Duo X (paged, no subpages): expose display screen button on page header
+                    var isEmptyDispSel = selectedDisplay && selectedDisplay.page === pageIdx
+                    badges.append($('<button type="button" class="bm-subpage-screen-btn" title="Open display screen editor for this page"></button>')
+                        .toggleClass('active', !!isEmptyDispSel)
+                        .html(SCREEN_SVG)
+                        .click(function (e) {
+                            e.stopPropagation()
+                            selectedKey = null
+                            selectedDisplay = { page: pageIdx, subpage: 0 }
+                            render()
+                        }))
                 }
                 header.append(badges)
 
@@ -781,7 +876,7 @@ function BindingsManager(options) {
                 var menuBtn = $('<button type="button" class="bm-icon-btn" title="Page actions">⋯</button>')
                     .click(function (e) {
                         e.stopPropagation()
-                        openPageMenu(e.currentTarget, state, pageIdx, pageBindings.length > 0)
+                        openPageMenu(e.currentTarget, state, pageIdx, !isEmpty)
                     })
                 actions.append(leftBtn, rightBtn, menuBtn)
                 header.append(actions)
@@ -800,10 +895,17 @@ function BindingsManager(options) {
                 })
 
                 card[0].addEventListener('dragover', function (e) {
-                    if (!dragPayload || dragPayload.kind !== 'page' || dragPayload.page === pageIdx) return
-                    e.preventDefault()
-                    e.dataTransfer.dropEffect = 'move'
-                    card.addClass('bm-page-drag-over')
+                    if (!dragPayload) return
+                    if (dragPayload.kind === 'page' && dragPayload.page !== pageIdx) {
+                        e.preventDefault()
+                        e.dataTransfer.dropEffect = 'move'
+                        card.addClass('bm-page-drag-over')
+                    } else if (!state.hasSubpages && (dragPayload.kind === 'widget-decl' || dragPayload.kind === 'widget-placed') &&
+                               widgetInfo.areas && widgetInfo.areas.length > 0) {
+                        e.preventDefault()
+                        e.dataTransfer.dropEffect = 'move'
+                        card.addClass('bm-page-drag-over')
+                    }
                 })
                 card[0].addEventListener('dragleave', function (e) {
                     if (!card[0].contains(e.relatedTarget)) {
@@ -811,13 +913,40 @@ function BindingsManager(options) {
                     }
                 })
                 card[0].addEventListener('drop', function (e) {
-                    if (!dragPayload || dragPayload.kind !== 'page' || dragPayload.page === pageIdx) return
-                    e.preventDefault()
-                    var fromP = dragPayload.page
-                    clearDragHighlights()
-                    var res = Draft.swapPages(state, fromP, pageIdx, true)
-                    if (res.ok) {
-                        commitDraft(res.state, 'Swap Page ' + (fromP + 1) + ' & Page ' + (pageIdx + 1))
+                    if (!dragPayload) return
+                    if (dragPayload.kind === 'page' && dragPayload.page !== pageIdx) {
+                        e.preventDefault()
+                        var fromP = dragPayload.page
+                        clearDragHighlights()
+                        var res = Draft.swapPages(state, fromP, pageIdx, true)
+                        if (res.ok) {
+                            commitDraft(res.state, 'Swap Page ' + (fromP + 1) + ' & Page ' + (pageIdx + 1))
+                        }
+                    } else if (!state.hasSubpages && dragPayload.kind === 'widget-decl' && widgetInfo.areas && widgetInfo.areas.length > 0) {
+                        e.preventDefault()
+                        var wDecl = dragPayload.widget
+                        clearDragHighlights()
+                        var area = bestFittingAreaForWidget(wDecl, widgetInfo.areas, state.widgets, pageIdx, 0)
+                        if (!area) return
+                        var pRes = Draft.placeWidget(state, {
+                            page: pageIdx, subpage: 0, area: area.id, instance: wDecl.instance, symbol: wDecl.symbol
+                        }, widgetInfo.areas, { dedupe: true })
+                        if (pRes.ok) {
+                            selectedKey = null
+                            selectedDisplay = { page: pageIdx, subpage: 0 }
+                            commitDraft(pRes.state, 'Place display widget ' + (wDecl.name || wDecl.symbol))
+                        }
+                    } else if (!state.hasSubpages && dragPayload.kind === 'widget-placed' && widgetInfo.areas && widgetInfo.areas.length > 0) {
+                        e.preventDefault()
+                        var mw = dragPayload.widget
+                        clearDragHighlights()
+                        if (mw.page === pageIdx) return
+                        var mRes = Draft.moveWidgetToSubpage(state, mw, pageIdx, 0, widgetInfo.areas)
+                        if (mRes.ok) {
+                            selectedKey = null
+                            selectedDisplay = { page: pageIdx, subpage: 0 }
+                            commitDraft(mRes.state, 'Move display widget ' + widgetDisplayName(mw))
+                        }
                     }
                 })
 
@@ -883,8 +1012,49 @@ function BindingsManager(options) {
             .attr('title', 'Drag onto any subpage (same page or another page) to swap subpages')
         hdr.append('<span class="bm-grip">⋮⋮</span>')
         hdr.append($('<span></span>').text(subLabel))
+        var isSubDispSel = !!(selectedDisplay && selectedDisplay.page === pageIdx && selectedDisplay.subpage === subIdx)
         if (subWidgets.length > 0) {
-            hdr.append($('<span class="bm-widget-badge" style="margin-left:3px;"></span>').text('W' + subWidgets.length))
+            var firstW = subWidgets[0]
+            var wName = widgetDisplayName(firstW)
+            var pillLabel = subWidgets.length > 1 ? (wName + ' +' + (subWidgets.length - 1)) : wName
+            var wPill = $('<span class="bm-widget-badge" draggable="true" style="margin-left:3px;"></span>')
+                .toggleClass('active', isSubDispSel)
+                .html(SCREEN_SVG + '<span></span>')
+                .attr('title', 'Click to edit display · Drag onto another subpage to move · ' + describeWidgetsList(subWidgets))
+            wPill.find('span').text(pillLabel)
+            var wRemove = $('<button type="button" class="bm-widget-badge-x" title="Remove display widget">&times;</button>')
+                .click(function (e) {
+                    e.stopPropagation()
+                    var rRes = Draft.removeWidget(state, firstW)
+                    if (rRes.ok) commitDraft(rRes.state, 'Remove display widget ' + wName)
+                })
+            wPill.append(wRemove)
+            wPill.click(function (e) {
+                e.stopPropagation()
+                selectedKey = null
+                selectedDisplay = { page: pageIdx, subpage: subIdx }
+                render()
+            })
+            wPill[0].addEventListener('dragstart', function (e) {
+                e.stopPropagation()
+                closeFloating()
+                dragPayload = { kind: 'widget-placed', widget: firstW }
+                e.dataTransfer.effectAllowed = 'move'
+                try { e.dataTransfer.setData('text/plain', 'widget-move:' + firstW.symbol) } catch (err) {}
+            })
+            wPill[0].addEventListener('dragend', clearDragHighlights)
+            hdr.append(wPill)
+        } else if (widgetInfo.areas && widgetInfo.areas.length > 0) {
+            var scrBtn = $('<button type="button" class="bm-subpage-screen-btn" title="Open display screen editor for this subpage"></button>')
+                .toggleClass('active', isSubDispSel)
+                .html(SCREEN_SVG)
+                .click(function (e) {
+                    e.stopPropagation()
+                    selectedKey = null
+                    selectedDisplay = { page: pageIdx, subpage: subIdx }
+                    render()
+                })
+            hdr.append(scrBtn)
         }
 
         var actions = $('<div class="bm-subpage-actions"></div>')
@@ -902,11 +1072,11 @@ function BindingsManager(options) {
                 var res = Draft.moveSubpage(state, pageIdx, subIdx, subIdx + 1, true)
                 if (res.ok) commitDraft(res.state, 'Move ' + subLabel + ' down on Page ' + (pageIdx + 1))
             })
-        var clrBtn = $('<button type="button" class="bm-icon-btn danger" title="Clear bindings in this subpage">&times;</button>')
-            .prop('disabled', !subHasBindings)
+        var clrBtn = $('<button type="button" class="bm-icon-btn danger" title="Clear bindings and display widgets in this subpage">&times;</button>')
+            .prop('disabled', !subHasBindings && subWidgets.length === 0)
             .click(function (e) {
                 e.stopPropagation()
-                var res = Draft.clearSubpage(state, pageIdx, subIdx)
+                var res = Draft.clearSubpage(state, pageIdx, subIdx, true)
                 if (res.ok) {
                     if (selectedKey && !Draft.findByKey(res.state, selectedKey)) selectedKey = null
                     commitDraft(res.state, 'Clear Page ' + (pageIdx + 1) + ' ' + subLabel)
@@ -930,12 +1100,20 @@ function BindingsManager(options) {
         })
 
         box[0].addEventListener('dragover', function (e) {
-            if (!dragPayload || dragPayload.kind !== 'subpage') return
-            if (dragPayload.page === pageIdx && dragPayload.subpage === subIdx) return
-            e.preventDefault()
-            e.stopPropagation()
-            e.dataTransfer.dropEffect = 'move'
-            box.addClass('bm-subpage-drag-over')
+            if (!dragPayload) return
+            if (dragPayload.kind === 'subpage') {
+                if (dragPayload.page === pageIdx && dragPayload.subpage === subIdx) return
+                e.preventDefault()
+                e.stopPropagation()
+                e.dataTransfer.dropEffect = 'move'
+                box.addClass('bm-subpage-drag-over')
+            } else if (dragPayload.kind === 'widget-decl' || dragPayload.kind === 'widget-placed') {
+                if (!widgetInfo.areas || !widgetInfo.areas.length) return
+                e.preventDefault()
+                e.stopPropagation()
+                e.dataTransfer.dropEffect = 'move'
+                box.addClass('bm-subpage-drag-over')
+            }
         })
         box[0].addEventListener('dragleave', function (e) {
             if (!box[0].contains(e.relatedTarget)) {
@@ -943,18 +1121,54 @@ function BindingsManager(options) {
             }
         })
         box[0].addEventListener('drop', function (e) {
-            if (!dragPayload || dragPayload.kind !== 'subpage') return
-            if (dragPayload.page === pageIdx && dragPayload.subpage === subIdx) return
-            e.preventDefault()
-            e.stopPropagation()
-            var fromP = dragPayload.page
-            var fromS = dragPayload.subpage
-            clearDragHighlights()
-            var res = Draft.swapSubpages(state, fromP, fromS, pageIdx, subIdx, true)
-            if (res.ok) {
-                commitDraft(res.state, 'Swap P' + (fromP + 1) + ' subpage ' + (fromS + 1) + ' & P' + (pageIdx + 1) + ' subpage ' + (subIdx + 1))
-            } else if (res.reason) {
-                new Notification('warn', res.reason, 4000)
+            if (!dragPayload) return
+            if (dragPayload.kind === 'subpage') {
+                if (dragPayload.page === pageIdx && dragPayload.subpage === subIdx) return
+                e.preventDefault()
+                e.stopPropagation()
+                var fromP = dragPayload.page
+                var fromS = dragPayload.subpage
+                clearDragHighlights()
+                var res = Draft.swapSubpages(state, fromP, fromS, pageIdx, subIdx, true)
+                if (res.ok) {
+                    commitDraft(res.state, 'Swap P' + (fromP + 1) + ' subpage ' + (fromS + 1) + ' & P' + (pageIdx + 1) + ' subpage ' + (subIdx + 1))
+                } else if (res.reason) {
+                    new Notification('warn', res.reason, 4000)
+                }
+            } else if (dragPayload.kind === 'widget-decl') {
+                e.preventDefault()
+                e.stopPropagation()
+                var wDecl = dragPayload.widget
+                clearDragHighlights()
+                var area = bestFittingAreaForWidget(wDecl, widgetInfo.areas, state.widgets, pageIdx, subIdx)
+                if (!area) {
+                    new Notification('warn', 'No compatible display area for ' + (wDecl.name || wDecl.symbol), 3500)
+                    return
+                }
+                var pRes = Draft.placeWidget(state, {
+                    page: pageIdx,
+                    subpage: subIdx,
+                    area: area.id,
+                    instance: wDecl.instance,
+                    symbol: wDecl.symbol,
+                }, widgetInfo.areas, { dedupe: true })
+                if (pRes.ok) {
+                    selectedKey = null
+                    selectedDisplay = { page: pageIdx, subpage: subIdx }
+                    commitDraft(pRes.state, 'Place display widget ' + (wDecl.name || wDecl.symbol))
+                }
+            } else if (dragPayload.kind === 'widget-placed') {
+                e.preventDefault()
+                e.stopPropagation()
+                var movedW = dragPayload.widget
+                clearDragHighlights()
+                if (movedW.page === pageIdx && movedW.subpage === subIdx) return
+                var mRes = Draft.moveWidgetToSubpage(state, movedW, pageIdx, subIdx, widgetInfo.areas)
+                if (mRes.ok) {
+                    selectedKey = null
+                    selectedDisplay = { page: pageIdx, subpage: subIdx }
+                    commitDraft(mRes.state, 'Move display widget ' + widgetDisplayName(movedW))
+                }
             }
         })
 
@@ -1017,6 +1231,7 @@ function BindingsManager(options) {
             slot.click(function (e) {
                 e.stopPropagation()
                 closeFloating()
+                selectedDisplay = null
                 selectedKey = binding.key
                 render()
             })
@@ -1381,6 +1596,240 @@ function BindingsManager(options) {
         input.focus()
     }
 
+    function describeWidgetsList(widgets) {
+        if (!widgets || !widgets.length) return ''
+        var areaMap = {}
+        for (var i = 0; i < (widgetInfo.areas || []).length; i++) {
+            areaMap[widgetInfo.areas[i].id] = widgetInfo.areas[i].name
+        }
+        var declMap = {}
+        for (var j = 0; j < (widgetInfo.available || []).length; j++) {
+            var d = widgetInfo.available[j]
+            declMap[d.instance + '|' + d.symbol] = (d.plugin ? (d.plugin + ': ') : '') + d.name
+        }
+        return widgets.map(function (w) {
+            var label = declMap[w.instance + '|' + w.symbol] || w.symbol
+            var area = areaMap[w.area] || w.area
+            return label + ' (' + area + ')'
+        }).join(', ')
+    }
+
+    function openAutoAssignPopover(anchor, state, pluginGroup) {
+        closeFloating()
+        if (typeof BindingsAutoAssign === 'undefined') return
+
+        var pop = $('<div class="bm-popover bm-auto-popover"></div>')
+        var head = $('<div class="bm-popover-head"></div>')
+        head.append($('<div class="bm-popover-title"></div>').text('Auto-assign: ' + pluginGroup.label))
+
+        var targetSelect = $('<select></select>')
+        if (state.pages > 0) {
+            var nextEmpty = BindingsAutoAssign.findNextEmptyPage(state, 1)
+            if (nextEmpty >= 0) {
+                targetSelect.append($('<option></option>').val('next_empty').text('Next empty page (Page ' + (nextEmpty + 1) + ')'))
+            }
+            for (var p = 0; p < state.pages; p++) {
+                targetSelect.append($('<option></option>').val('fill:' + p).text('Fill free slots on Page ' + (p + 1)))
+            }
+            for (var rp = 0; rp < state.pages; rp++) {
+                targetSelect.append($('<option></option>').val('replace:' + rp).text('Replace Page ' + (rp + 1)))
+            }
+            var targetRow = $('<div class="bm-auto-target"><label>Target</label></div>').append(targetSelect)
+            head.append(targetRow)
+        }
+        pop.append(head)
+
+        var list = $('<div class="bm-popover-list"></div>')
+        var pluginWidgets = (widgetInfo.available || []).filter(function (w) { return w.instance === pluginGroup.id })
+        var pluginLayouts = layoutsByInstance[pluginGroup.id] || []
+
+        function readPlacementChoice() {
+            if (state.pages <= 0) return { mode: 'fill', targetPage: null }
+            var val = targetSelect.val() || 'next_empty'
+            if (val === 'next_empty') return { mode: 'next_empty', targetPage: 0 }
+            var parts = val.split(':')
+            return { mode: parts[0], targetPage: parseInt(parts[1], 10) || 0 }
+        }
+
+        function collectExternalKeys() {
+            var ext = {}
+            for (var i = 0; i < pluginGroup.params.length; i++) {
+                var k = pluginGroup.params[i].key
+                var kind = externalBindingKind(k)
+                if (kind) ext[k] = kind
+            }
+            return ext
+        }
+
+        function finishAutoAssign(res, actionLabel) {
+            if (!res.ok) {
+                new Notification('warn', res.reason || 'Nothing could be auto-assigned', 4500)
+                return
+            }
+            closeFloating()
+            if (res.placedBindings.length > 0) {
+                selectedKey = res.placedBindings[0].key
+            }
+            commitDraft(res.state, actionLabel)
+
+            // Scroll target page card into view
+            if (res.targetPage != null) {
+                var cardEl = win.find('.bm-page-card[data-page="' + res.targetPage + '"]')[0]
+                if (cardEl && cardEl.scrollIntoView) {
+                    cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
+                }
+            }
+
+            var bits = []
+            if (res.placedBindings.length) bits.push(res.placedBindings.length + ' binding' + (res.placedBindings.length === 1 ? '' : 's'))
+            if (res.placedWidgets.length) bits.push(res.placedWidgets.length + ' display widget' + (res.placedWidgets.length === 1 ? '' : 's'))
+            var pageMsg = res.targetPage != null ? (' on Page ' + (res.targetPage + 1)) : ''
+            new Notification('info', 'Staged ' + actionLabel + pageMsg + ': ' + bits.join(', '), 4500)
+        }
+
+        // Plugin-defined layouts (prominent primary buttons when available!)
+        var hasCustomLayouts = pluginLayouts.length > 0
+        if (hasCustomLayouts) {
+            list.append('<div class="bm-auto-section-title">Recommended Layout' + (pluginLayouts.length > 1 ? 's' : '') + '</div>')
+            var layoutsWrap = $('<div class="bm-auto-layouts-list"></div>')
+            for (var li = 0; li < pluginLayouts.length; li++) {
+                ;(function (lay, idx) {
+                    var item = $('<button type="button" class="bm-auto-layout-item"></button>')
+                    if (idx === 0) item.addClass('primary')
+                    var badgeText = lay.source === 'user'
+                        ? 'User'
+                        : (lay.exactDevice ? (lay.devices && lay.devices[0] ? lay.devices[0].toUpperCase() : 'Device') : 'Universal')
+                    var top = $('<div class="bm-auto-layout-top"></div>')
+                        .append($('<span class="bm-auto-layout-name"></span>').text(lay.name))
+                        .append($('<span class="bm-auto-layout-badge"></span>').text(badgeText))
+                    item.append(top)
+                    if (lay.description) {
+                        item.append($('<div class="bm-auto-layout-desc"></div>').text(lay.description))
+                    }
+                    item.click(function (e) {
+                        e.stopPropagation()
+                        var choice = readPlacementChoice()
+                        var res = BindingsAutoAssign.applyLayout(state, {
+                            instance: pluginGroup.id,
+                            label: pluginGroup.label,
+                            params: pluginGroup.params,
+                        }, lay, widgetInfo, {
+                            mode: choice.mode,
+                            targetPage: choice.targetPage,
+                            includeWidgets: true,
+                            externalKeys: collectExternalKeys(),
+                        })
+                        finishAutoAssign(res, lay.name)
+                    })
+                    layoutsWrap.append(item)
+                })(pluginLayouts[li], li)
+            }
+            list.append(layoutsWrap)
+        }
+
+        // Heuristic Auto-Assign section (collapsed disclosure when plugin defines layouts; primary when none)
+        var fallbackWrap = $('<div></div>')
+        if (hasCustomLayouts) {
+            fallbackWrap.hide()
+            var toggleBtn = $('<button type="button" class="bm-auto-fallback-toggle"><span>▸ Generic auto-assign (ignore layouts)</span></button>')
+                .click(function (e) {
+                    e.stopPropagation()
+                    var open = fallbackWrap.is(':visible')
+                    fallbackWrap.toggle(!open)
+                    $(this).find('span').text((open ? '▸' : '▾') + ' Generic auto-assign (ignore layouts)')
+                })
+            list.append(toggleBtn)
+        } else {
+            fallbackWrap.append('<div class="bm-auto-section-title">Quick Auto-Assign</div>')
+        }
+
+        var hasBypass = pluginGroup.params.some(function (p) { return p.symbol === ':bypass' })
+        var hasPresets = pluginGroup.params.some(function (p) { return p.symbol === ':presets' })
+
+        var optBox = $('<div class="bm-auto-options"></div>')
+        var bypassChk = $('<input type="checkbox" checked>')
+        if (hasBypass) {
+            optBox.append($('<label class="bm-toggle-label" style="margin:0;"></label>').append(bypassChk, ' On / Off'))
+        }
+        var presetsChk = $('<input type="checkbox">')
+        if (hasPresets) {
+            optBox.append($('<label class="bm-toggle-label" style="margin:0;"></label>').append(presetsChk, ' Presets'))
+        }
+        var widgetsChk = $('<input type="checkbox" checked>')
+        if (pluginWidgets.length > 0) {
+            optBox.append($('<label class="bm-toggle-label" style="margin:0;"></label>').append(widgetsChk, ' Displays (' + pluginWidgets.length + ')'))
+        }
+        if (optBox.children().length > 0) {
+            fallbackWrap.append(optBox)
+        }
+
+        var cap = BindingsAutoAssign.countSinglePageCapacity(state)
+        var knobCount = pluginGroup.params.filter(function (p) {
+            return p.symbol !== ':bypass' && p.symbol !== ':presets' &&
+                   !(p.port && p.port.properties && (p.port.properties.indexOf('trigger') >= 0 || p.port.properties.indexOf('toggled') >= 0))
+        }).length
+
+        var actions = $('<div class="bm-auto-actions"></div>')
+        var singleBtn = $('<button type="button" class="bm-btn"></button>')
+            .toggleClass('bm-btn-primary', !hasCustomLayouts)
+            .append('<span>Auto-assign to 1 page</span>')
+            .append($('<span style="font-size:11px;opacity:0.8;"></span>').text(
+                pluginWidgets.length > 0 ? ('Controls + ' + pluginWidgets.length + ' display' + (pluginWidgets.length > 1 ? 's' : '')) : 'Knobs & switches'
+            ))
+            .click(function (e) {
+                e.stopPropagation()
+                var choice = readPlacementChoice()
+                var res = BindingsAutoAssign.autoAssignHeuristic(state, {
+                    instance: pluginGroup.id,
+                    label: pluginGroup.label,
+                    params: pluginGroup.params,
+                }, widgetInfo, {
+                    mode: choice.mode,
+                    targetPage: choice.targetPage,
+                    spanPages: false,
+                    includeBypass: hasBypass && bypassChk.prop('checked'),
+                    includePresets: hasPresets && presetsChk.prop('checked'),
+                    includeWidgets: pluginWidgets.length > 0 && widgetsChk.prop('checked'),
+                    externalKeys: collectExternalKeys(),
+                })
+                finishAutoAssign(res, 'Auto-assign ' + pluginGroup.label)
+            })
+        actions.append(singleBtn)
+
+        if (state.pages > 1 && cap.knobsPerPage > 0 && knobCount > cap.knobsPerPage) {
+            var multiBtn = $('<button type="button" class="bm-btn"></button>')
+                .append('<span>Auto-assign all (multi-page)</span>')
+                .append($('<span style="font-size:11px;color:#6b7280;"></span>').text(knobCount + ' params'))
+                .click(function (e) {
+                    e.stopPropagation()
+                    var choice = readPlacementChoice()
+                    var res = BindingsAutoAssign.autoAssignHeuristic(state, {
+                        instance: pluginGroup.id,
+                        label: pluginGroup.label,
+                        params: pluginGroup.params,
+                    }, widgetInfo, {
+                        mode: choice.mode,
+                        targetPage: choice.targetPage,
+                        spanPages: true,
+                        includeBypass: hasBypass && bypassChk.prop('checked'),
+                        includePresets: hasPresets && presetsChk.prop('checked'),
+                        includeWidgets: pluginWidgets.length > 0 && widgetsChk.prop('checked'),
+                        externalKeys: collectExternalKeys(),
+                    })
+                    finishAutoAssign(res, 'Auto-assign all ' + pluginGroup.label)
+                })
+            actions.append(multiBtn)
+        }
+
+        fallbackWrap.append(actions)
+        list.append(fallbackWrap)
+        pop.append(list)
+
+        $('body').append(pop)
+        positionFloating(pop, anchor, 316, 400)
+        activePopover = pop
+    }
+
     function openPageMenu(anchor, state, pageIdx, hasBindings) {
         closeFloating()
         var menu = $('<div class="bm-menu"></div>')
@@ -1414,18 +1863,40 @@ function BindingsManager(options) {
 
         menu.append('<div class="bm-menu-sep"></div>')
 
-        var clearBtn = $('<button type="button" class="danger">Clear page bindings</button>')
+        var clearBtn = $('<button type="button" class="danger">Clear page (bindings &amp; displays)</button>')
             .prop('disabled', !hasBindings)
             .click(function (e) {
                 e.stopPropagation()
                 closeFloating()
-                var res = Draft.clearPage(state, pageIdx)
+                var res = Draft.clearPage(state, pageIdx, true)
                 if (res.ok) {
                     if (selectedKey && !Draft.findByKey(res.state, selectedKey)) selectedKey = null
                     commitDraft(res.state, 'Clear Page ' + (pageIdx + 1))
                 }
             })
         menu.append(clearBtn)
+
+        var canDelete = false
+        for (var dp = pageIdx; dp < state.pages; dp++) {
+            if (!Draft.pageIsEmpty(state, dp, true)) {
+                canDelete = true
+                break
+            }
+        }
+        var deleteBtn = $('<button type="button" class="danger">Delete page (shift left)</button>')
+            .prop('disabled', !canDelete)
+            .click(function (e) {
+                e.stopPropagation()
+                closeFloating()
+                var res = Draft.deletePage(state, pageIdx, true)
+                if (res.ok) {
+                    if (selectedKey && !Draft.findByKey(res.state, selectedKey)) selectedKey = null
+                    commitDraft(res.state, 'Delete Page ' + (pageIdx + 1))
+                } else if (res.reason) {
+                    new Notification('warn', res.reason, 4000)
+                }
+            })
+        menu.append(deleteBtn)
 
         $('body').append(menu)
         positionFloating(menu, anchor, 195, 290)
@@ -1436,14 +1907,260 @@ function BindingsManager(options) {
     // Right Inspector Panel
     // -------------------------------------------------------------------------
 
+    function widgetDisplayName(w) {
+        if (!w) return ''
+        for (var i = 0; i < (widgetInfo.available || []).length; i++) {
+            var d = widgetInfo.available[i]
+            if (d.instance === w.instance && d.symbol === w.symbol) {
+                return d.name || w.symbol
+            }
+        }
+        return w.symbol
+    }
+
+    function widgetDeclFor(w) {
+        if (!w) return null
+        for (var i = 0; i < (widgetInfo.available || []).length; i++) {
+            var d = widgetInfo.available[i]
+            if (d.instance === w.instance && d.symbol === w.symbol) return d
+        }
+        return null
+    }
+
+    function widgetFitsArea(decl, area) {
+        if (!decl || !area || !area.rect) return false
+        var w = area.rect[2], h = area.rect[3]
+        var minW = Math.max(1, decl.minWidth || 0)
+        var minH = Math.max(1, decl.minHeight || 0)
+        var fmts = decl.formats || 1
+        return w >= minW && h >= minH && (fmts & (1 << (area.format || 0))) !== 0
+    }
+
+    function bestFittingAreaForWidget(decl, areas, existingWidgets, page, subpage) {
+        var matching = (areas || []).filter(function (a) { return widgetFitsArea(decl, a) })
+        if (!matching.length) return null
+        var nw = decl.naturalWidth || decl.minWidth || 1
+        var nh = decl.naturalHeight || decl.minHeight || 1
+        matching.sort(function (a, b) {
+            var da = Math.abs(a.rect[2] - nw) + Math.abs(a.rect[3] - nh)
+            var db = Math.abs(b.rect[2] - nw) + Math.abs(b.rect[3] - nh)
+            return da - db
+        })
+        return matching[0]
+    }
+
+    function renderDisplayInspector(inspector, state) {
+        var page = selectedDisplay.page
+        var subpage = selectedDisplay.subpage != null ? selectedDisplay.subpage : 0
+        var areas = widgetInfo.areas || []
+        var displays = (widgetInfo.displays && widgetInfo.displays.length)
+            ? widgetInfo.displays
+            : [{ id: 'display', name: 'Display', rect: [0, 0, 128, 64] }]
+        var activeDisplay = displays[0]
+        if (selectedDisplay.displayId) {
+            for (var di = 0; di < displays.length; di++) {
+                if (displays[di].id === selectedDisplay.displayId) {
+                    activeDisplay = displays[di]
+                    break
+                }
+            }
+        }
+
+        var romans = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII']
+        var titleBox = $('<div class="bm-inspector-title"></div>')
+            .append('<div class="bm-inspector-plugin"><span>Display Screen</span></div>')
+            .append($('<div class="bm-inspector-param"></div>').text(
+                'Page ' + (page + 1) + (state.hasSubpages ? (' · Subpage ' + (romans[subpage] || (subpage + 1))) : '')
+            ))
+
+        if (state.hasSubpages && state.subpageCount > 1) {
+            var tabs = $('<div class="bm-oled-tabs"></div>')
+            for (var s = 0; s < state.subpageCount; s++) {
+                ;(function (sIdx) {
+                    var cnt = (state.widgets || []).filter(function (w) { return w.page === page && w.subpage === sIdx }).length
+                    tabs.append($('<button type="button" class="bm-oled-tab"></button>')
+                        .toggleClass('active', sIdx === subpage)
+                        .text((romans[sIdx] || (sIdx + 1)) + (cnt ? (' (' + cnt + ')') : ''))
+                        .click(function () {
+                            selectedDisplay = { page: page, subpage: sIdx, displayId: activeDisplay.id }
+                            render()
+                        }))
+                })(s)
+            }
+            titleBox.append(tabs)
+        }
+        if (displays.length > 1) {
+            var dTabs = $('<div class="bm-oled-tabs"></div>')
+            for (var dIdx = 0; dIdx < displays.length; dIdx++) {
+                ;(function (disp) {
+                    dTabs.append($('<button type="button" class="bm-oled-tab"></button>')
+                        .toggleClass('active', disp.id === activeDisplay.id)
+                        .text(disp.name || disp.id)
+                        .click(function () {
+                            selectedDisplay = { page: page, subpage: subpage, displayId: disp.id }
+                            render()
+                        }))
+                })(displays[dIdx])
+            }
+            titleBox.append(dTabs)
+        }
+        inspector.append(titleBox)
+
+        // Interactive scaled 2x OLED preview (fits snugly inside 280px Inspector)
+        var dispW = (activeDisplay.rect && activeDisplay.rect[2]) || 128
+        var dispH = (activeDisplay.rect && activeDisplay.rect[3]) || 64
+        var drawW = 244
+        var scale = drawW / dispW
+        var drawH = Math.round(dispH * scale)
+
+        var frame = $('<div class="bm-oled-frame"></div>')
+        var screen = $('<div class="bm-oled-screen"></div>').css({ width: drawW + 'px', height: drawH + 'px' })
+
+        // Map single-cell areas to bound control labels for context!
+        var cellActuatorHints = {
+            c1: '/hmi/knob1', c2: '/hmi/knob2', c3: '/hmi/knob3',
+            col1: '/hmi/knob1', col2: '/hmi/knob2', col3: '/hmi/knob3',
+            footB: '/hmi/footswitch1', footC: '/hmi/footswitch2',
+        }
+
+        var dispAreas = areas.filter(function (a) { return !a.display || a.display === activeDisplay.id })
+        var singleCellAreas = dispAreas.filter(function (a) { return a.cells && a.cells.length === 1 })
+        for (var ci = 0; ci < singleCellAreas.length; ci++) {
+            var cellArea = singleCellAreas[ci]
+            var actUri = cellActuatorHints[cellArea.cells[0]] || cellActuatorHints[cellArea.id]
+            var bound = actUri ? Draft.findAtSlot(state, actUri, page, cellArea.subpages ? subpage : 0) : null
+            var labelTxt = bound ? bound.label : cellArea.name
+            var cellEl = $('<div class="bm-oled-cell"></div>').css({
+                left: Math.round(cellArea.rect[0] * scale) + 'px',
+                top: Math.round(cellArea.rect[1] * scale) + 'px',
+                width: Math.round(cellArea.rect[2] * scale) + 'px',
+                height: Math.round(cellArea.rect[3] * scale) + 'px',
+            }).attr('title', cellArea.name + (bound ? (' — ' + bound.label) : ''))
+            cellEl.append($('<span class="bm-oled-cell-name"></span>').text(labelTxt))
+            screen.append(cellEl)
+        }
+
+        // Render placed widgets visible on this (page, subpage)
+        var activeWidgets = (state.widgets || []).filter(function (w) {
+            if (w.page !== page) return false
+            var a = null
+            for (var ai = 0; ai < dispAreas.length; ai++) {
+                if (dispAreas[ai].id === w.area) { a = dispAreas[ai]; break }
+            }
+            if (!a) return false
+            return !a.subpages || w.subpage === subpage
+        })
+
+        for (var wi = 0; wi < activeWidgets.length; wi++) {
+            var pw = activeWidgets[wi]
+            var pArea = dispAreas.find(function (a) { return a.id === pw.area })
+            if (!pArea) continue
+            var wBox = $('<div class="bm-oled-placed"></div>').css({
+                left: Math.round(pArea.rect[0] * scale) + 'px',
+                top: Math.round(pArea.rect[1] * scale) + 'px',
+                width: Math.round(pArea.rect[2] * scale) + 'px',
+                height: Math.round(pArea.rect[3] * scale) + 'px',
+            })
+            wBox.append($('<span></span>').text(widgetDisplayName(pw)))
+            wBox.append($('<span class="bm-oled-placed-sub"></span>').text(pArea.name))
+            screen.append(wBox)
+        }
+
+        frame.append(screen)
+        frame.append('<div class="bm-oled-legend">Live OLED preview · change area or add widgets below</div>')
+        inspector.append(frame)
+
+        // Placed widgets list with Area selector + Remove
+        if (activeWidgets.length > 0) {
+            var placedField = $('<div class="bm-field"><label>Widgets on this screen</label></div>')
+            for (var pi = 0; pi < activeWidgets.length; pi++) {
+                ;(function (placed) {
+                    var decl = widgetDeclFor(placed)
+                    var card = $('<div class="bm-oled-widget-card"></div>')
+                    var top = $('<div class="bm-oled-widget-card-top"></div>')
+                        .append($('<span class="bm-oled-widget-card-name"></span>').text((decl && decl.plugin ? (decl.plugin + ': ') : '') + widgetDisplayName(placed)))
+                        .append($('<button type="button" class="bm-icon-btn danger" title="Remove widget">&times;</button>').click(function () {
+                            var rRes = Draft.removeWidget(state, placed)
+                            if (rRes.ok) commitDraft(rRes.state, 'Remove display widget ' + widgetDisplayName(placed))
+                        }))
+                    card.append(top)
+
+                    var areaSel = $('<select title="Display area"></select>')
+                    for (var ai = 0; ai < dispAreas.length; ai++) {
+                        var candArea = dispAreas[ai]
+                        if (!decl || widgetFitsArea(decl, candArea) || candArea.id === placed.area) {
+                            areaSel.append($('<option></option>').val(candArea.id).text(candArea.name))
+                        }
+                    }
+                    areaSel.val(placed.area)
+                    areaSel.on('change', function () {
+                        var newAreaId = $(this).val()
+                        if (newAreaId === placed.area) return
+                        var removed = Draft.removeWidget(state, placed)
+                        var base = removed.ok ? removed.state : state
+                        var placedRes = Draft.placeWidget(base, {
+                            page: page,
+                            subpage: subpage,
+                            area: newAreaId,
+                            instance: placed.instance,
+                            symbol: placed.symbol,
+                        }, areas, { dedupe: false })
+                        if (placedRes.ok) commitDraft(placedRes.state, 'Resize display widget ' + widgetDisplayName(placed))
+                    })
+                    card.append(areaSel)
+                    placedField.append(card)
+                })(activeWidgets[pi])
+            }
+            inspector.append(placedField)
+        }
+
+        // Available display widgets to add onto this screen
+        var available = widgetInfo.available || []
+        if (available.length > 0) {
+            var addField = $('<div class="bm-field"><label>Add widget to this screen</label></div>')
+            var addList = $('<div class="bm-oled-add-list"></div>')
+            for (var av = 0; av < available.length; av++) {
+                ;(function (wDecl) {
+                    var btn = $('<button type="button" class="bm-oled-add-btn"></button>')
+                        .append($('<span></span>').text((wDecl.plugin ? (wDecl.plugin + ': ') : '') + (wDecl.name || wDecl.symbol)))
+                        .append('<span style="font-size:10.5px;opacity:0.8;">+ Place</span>')
+                        .click(function () {
+                            var area = bestFittingAreaForWidget(wDecl, dispAreas, state.widgets, page, subpage)
+                            if (!area) {
+                                new Notification('warn', 'Widget does not fit on this display', 3000)
+                                return
+                            }
+                            var pRes = Draft.placeWidget(state, {
+                                page: page,
+                                subpage: subpage,
+                                area: area.id,
+                                instance: wDecl.instance,
+                                symbol: wDecl.symbol,
+                            }, areas, { dedupe: false })
+                            if (pRes.ok) commitDraft(pRes.state, 'Place display widget ' + (wDecl.name || wDecl.symbol))
+                        })
+                    addList.append(btn)
+                })(available[av])
+            }
+            addField.append(addList)
+            inspector.append(addField)
+        } else {
+            inspector.append('<div style="font-size:12px;color:#6b7280;">No plugins on this pedalboard declare HMI display widgets.</div>')
+        }
+    }
+
     function renderInspector(inspector, state) {
+        if (selectedDisplay && widgetInfo.areas && widgetInfo.areas.length > 0) {
+            renderDisplayInspector(inspector, state)
+            return
+        }
         var binding = selectedKey ? Draft.findByKey(state, selectedKey) : null
         if (!binding) {
             inspector.append(
                 '<div class="bm-inspector-empty">' +
                 '<strong>Inspector</strong>' +
                 'Click any bound control to edit its label, range, sensitivity, momentary mode, or LED colour.<br><br>' +
-                'Drag any tile onto another tile to <b>swap</b> them, or drag page &amp; subpage headers to reorganize.' +
+                'Click any subpage <b>display icon</b> or widget pill to preview &amp; edit the OLED screen right here.' +
                 '</div>'
             )
             return
@@ -1932,6 +2649,7 @@ function BindingsManager(options) {
     this.open = function (initialTab) {
         activeTab = initialTab || 'device'
         selectedKey = null
+        selectedDisplay = null
         selectedExtKey = null
         searchQuery = ''
         unboundOnly = false
@@ -2002,17 +2720,53 @@ function BindingsManager(options) {
             })
         }
 
-        // Fetch current display widgets so page/subpage swaps move them automatically
+        // Fetch current display widgets and plugin-declared HMI layouts in parallel
+        var pendingFetches = 2
+        var widgetsLayout = null
+        widgetInfo = { areas: [], available: [], displays: [] }
+        layoutsByInstance = {}
+
+        function onFetchDone() {
+            pendingFetches--
+            if (pendingFetches === 0) {
+                initWithWidgets(widgetsLayout)
+            }
+        }
+
         $.ajax({
             url: '/pedalboard/hmi-widgets',
             type: 'GET',
             dataType: 'json',
             cache: false,
             success: function (data) {
-                initWithWidgets(data && Array.isArray(data.layout) ? data.layout : null)
+                if (data) {
+                    widgetInfo = {
+                        areas: Array.isArray(data.areas) ? data.areas : [],
+                        available: Array.isArray(data.available) ? data.available : [],
+                        displays: Array.isArray(data.displays) ? data.displays : [],
+                    }
+                    widgetsLayout = Array.isArray(data.layout) ? data.layout : null
+                }
+                onFetchDone()
             },
             error: function () {
-                initWithWidgets(null)
+                onFetchDone()
+            },
+        })
+
+        $.ajax({
+            url: '/pedalboard/hmi-layouts',
+            type: 'GET',
+            dataType: 'json',
+            cache: false,
+            success: function (data) {
+                if (data && data.layoutsByInstance) {
+                    layoutsByInstance = data.layoutsByInstance
+                }
+                onFetchDone()
+            },
+            error: function () {
+                onFetchDone()
             },
         })
     }

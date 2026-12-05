@@ -180,11 +180,33 @@ const portLookup = (inst, sym) => PORTS[inst + '/' + sym] || null
     let insertFail = Draft.insertEmptyPage(inserted.state, 0, true)
     assert.strictEqual(insertFail.ok, false)
 
-    // Clear page bindings leaves widgets intact
-    let cleared = Draft.clearPage(state, 0)
+    // Clear page clears bindings and display widgets by default (and leaves widgets when includeWidgets=false)
+    let clearedKeep = Draft.clearPage(state, 0, false)
+    assert.strictEqual(clearedKeep.ok, true)
+    assert.strictEqual(Draft.findByKey(clearedKeep.state, '/graph/delay/mix'), null)
+    assert.strictEqual(clearedKeep.state.widgets.length, 2)
+
+    let cleared = Draft.clearPage(state, 0, true)
     assert.strictEqual(cleared.ok, true)
-    assert.strictEqual(Draft.findByKey(cleared.state, '/graph/delay/mix'), null)
-    assert.strictEqual(cleared.state.widgets.length, 2)
+    assert.strictEqual(Draft.pageIsEmpty(cleared.state, 0, true), true, 'cleared page has neither bindings nor widgets')
+    assert.strictEqual(cleared.state.widgets.length, 1)
+
+    // Delete page removes page bindings & widgets and shifts remaining pages left
+    let deleted = Draft.deletePage(state, 0, true)
+    assert.strictEqual(deleted.ok, true)
+    assert.strictEqual(Draft.findByKey(deleted.state, '/graph/delay/mix'), null, 'deleted page 0 binding removed')
+    assert.strictEqual(Draft.findByKey(deleted.state, '/graph/reverb/decay').page, 0, 'page 1 shifted to page 0')
+    assert.strictEqual(Draft.findByKey(deleted.state, '/graph/delay/:bypass').page, 1, 'page 2 shifted to page 1')
+    assert.strictEqual(deleted.state.widgets.length, 1, 'page 0 widget removed')
+    assert.strictEqual(deleted.state.widgets[0].page, 0, 'page 1 widget shifted to page 0')
+
+    // Deleting an empty gap page shifts later pages left too
+    let gapDeleted = Draft.deletePage(inserted.state, 0, true)
+    assert.strictEqual(gapDeleted.ok, true)
+    assert.strictEqual(Draft.findByKey(gapDeleted.state, '/graph/delay/:bypass').page, 2, 'gap closed and pages shifted left')
+
+    // Deleting trailing empty page with nothing after returns ok: false
+    assert.strictEqual(Draft.deletePage(state, 3, true).ok, false)
 }
 
 // --- 5. Subpage Swap (same page & cross-page) + Subpage Reorder + Subpage Widgets ---------------
