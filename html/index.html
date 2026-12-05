@@ -29,6 +29,7 @@
 <link rel="stylesheet" type="text/css" href="css/vumeter.css?v={{version}}"/>
 <link rel="stylesheet" type="text/css" href="css/main.css?v={{version}}"/>
 <link rel="stylesheet" type="text/css" href="css/dashboard.css?v={{version}}"/>
+<link rel="stylesheet" type="text/css" href="css/bindings_manager.css?v={{version}}"/>
 <link rel="stylesheet" type="text/css" href="css/fonts.css?v={{version}}"/>
 <link rel="stylesheet" type="text/css" href="img/icons/icons.css?v={{version}}"/>
 <link rel="stylesheet" type="text/css" href="css/pedals.css?v={{version}}"/>
@@ -140,6 +141,7 @@ $('document').ready(function() {
         midiPortsList: $("#midi-ports-list"),
         hmiWidgetsButton: $('#pedalboard-info .js-hmi-widgets'),
         hmiWidgetsWindow: $('#hmi-widgets-window'),
+        bindingsManagerWindow: $('#bindings-manager-window'),
         pedalPresetsWindow: $('#pedal-presets-window'),
         pedalPresetsList: $("#pedal-presets-list"),
         pedalPresetsOverlay: $("#pedal-presets-list-input"),
@@ -409,6 +411,7 @@ $('document').ready(function() {
 <script type="text/javascript" src="js/cloudplugin.js?v={{version}}"></script>
 <script type="text/javascript" src="js/mididevices.js?v={{version}}"></script>
 <script type="text/javascript" src="js/hmiwidgets.js?v={{version}}"></script>
+<script type="text/javascript" src="js/bindings_manager.js?v={{version}}"></script>
 <script type="text/javascript" src="js/snapshot.js?v={{version}}"></script>
 <script type="text/javascript" src="js/hardware.js?v={{version}}"></script>
 <script type="text/javascript" src="js/share.js?v={{version}}"></script>
@@ -424,6 +427,7 @@ $('document').ready(function() {
 <script type="text/javascript" src="js/utils/tempo.js?v={{version}}"></script>
 <script type="text/javascript" src="js/utils/criticalpath.js?v={{version}}"></script>
 <script type="text/javascript" src="js/utils/hmiwidgetsplan.js?v={{version}}"></script>
+<script type="text/javascript" src="js/utils/bindings_draft.js?v={{version}}"></script>
 <script type="text/javascript" src="js/utils/plugins.js?v={{version}}"></script>
 <script type="text/javascript" src="js/report.js?v={{version}}"></script>
 <script type="text/javascript" src="js/cpuload.js?v={{version}}"></script>
@@ -819,6 +823,37 @@ $('document').ready(function() {
                 <div class="actions">
                     <button class="js-cancel btn btn-danger">Cancel</button>
                     <button class="js-submit btn btn-success">Save</button>
+                </div>
+            </div>
+        </div>
+
+        <div id="bindings-manager-window" class="mod-hidden">
+            <div class="bm-dialog" role="dialog" aria-modal="true" aria-label="Bindings Manager">
+                <div class="bm-header">
+                    <h1 class="bm-title">Bindings Manager</h1>
+                    <div class="bm-tabs" role="tablist">
+                        <button type="button" class="bm-tab active" data-tab="device">Device <span class="bm-tab-count">0</span></button>
+                        <button type="button" class="bm-tab" data-tab="midi">MIDI <span class="bm-tab-count">0</span></button>
+                        <button type="button" class="bm-tab" data-tab="cc">Control Chain <span class="bm-tab-count">0</span></button>
+                        <button type="button" class="bm-tab" data-tab="cv">CV <span class="bm-tab-count">0</span></button>
+                    </div>
+                    <div class="bm-toolbar">
+                        <div class="js-bm-device-tools" style="display:inline-flex;align-items:center;gap:6px;">
+                            <button type="button" class="bm-btn js-bm-undo" disabled>↶ Undo</button>
+                            <button type="button" class="bm-btn js-bm-redo" disabled>↷ Redo</button>
+                            <label class="bm-toggle-label"><input type="checkbox" class="js-bm-show-empty"> Show all pages</label>
+                        </div>
+                        <button type="button" class="bm-close js-bm-close" title="Close">&times;</button>
+                    </div>
+                </div>
+                <div class="bm-body js-bm-body"></div>
+                <div class="bm-footer">
+                    <div class="bm-status js-bm-status">No pending changes</div>
+                    <div class="bm-footer-actions">
+                        <button type="button" class="bm-btn bm-btn-ghost js-bm-revert" style="display:none;">Revert All</button>
+                        <button type="button" class="bm-btn js-bm-cancel">Cancel</button>
+                        <button type="button" class="bm-btn bm-btn-primary js-bm-apply" disabled>Apply Changes</button>
+                    </div>
                 </div>
             </div>
         </div>

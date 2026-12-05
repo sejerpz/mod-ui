@@ -158,6 +158,15 @@ function Desktop(elements) {
         modified: function () { self.setPedalboardAsModified(true) },
     })
 
+    this.bindingsManager = new BindingsManager({
+        window: elements.bindingsManagerWindow,
+        hardwareManager: function () { return self.hardwareManager },
+        getPlugins: function () { return self.pedalboard.data('plugins') || {} },
+        getTransportControls: function () { return self.transportControls },
+        isApp: function () { return self.isApp },
+        modified: function () { self.setPedalboardAsModified(true) },
+    })
+
     this.saveConfigValue = function (key, value, callback) {
         $.ajax({
             url: '/config/set',
@@ -1084,17 +1093,7 @@ function Desktop(elements) {
       $(this).toggleClass('selected')
     })
     elements.pbAddressingButton.click(function () {
-        console.log('show bindings');
-        const port = {
-            symbol: ':overview',
-            properties : [ ],
-            scalePoints: [ ],
-            ranges: {
-                minimum: 0,
-                maximum: 0
-            }
-        }
-        self.hardwareManager.open_overview("/pedalboard", desktop.pedalboard.data('plugins'))
+        self.bindingsManager.open('device')
     })
     elements.resetButton.click(function () {
         self.reset(function () {

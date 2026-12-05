@@ -769,7 +769,10 @@ function HardwareManager(options) {
                       if (model.is_overview) {
                         cell.addClass('binded').draggable(draggableOptions)
                       } else {
-                        cell.addClass('disabled')
+                        cell.addClass('occupied-replaceable')
+                        cell.attr('data-occupied-key', instance)
+                        cell.attr('data-occupied-label', addressing.label)
+                        cell.attr('title', addressing.label + ' (click to replace)')
                       }
                     }
                   }
@@ -989,6 +992,15 @@ function HardwareManager(options) {
         // Remove 'selected' class to all cells then add it to the clicked one
         deviceTable.find('td').removeClass('selected')
         $(this).addClass('selected')
+
+        // Warn when replacing an existing binding on this slot
+        deviceTable.find('.replace-warning').remove()
+        if (!model.is_overview && $(this).hasClass('occupied-replaceable')) {
+          var occLabel = $(this).attr('data-occupied-label') || 'existing binding'
+          $('<div class="replace-warning"></div>')
+            .text('Replacing "' + occLabel + '" on this slot (it will be unassigned on Save).')
+            .appendTo(deviceTable)
+        }
 
         selectAddressing(page, subpage, actuatorUri)
       })
@@ -2133,27 +2145,67 @@ function HardwareManager(options) {
                 }
             })
         }
-        // otherwise just address it now
+        // otherwise just address it now (unassigning any displaced HMI binding on the target slot first)
         else {
-          self.addressNow(
-            instance,
-            port,
-            actuator,
-            minv,
-            maxv,
-            labelValue,
-            sensitivityValue,
-            tempoValue,
-            dividerValue,
-            dividerOptions,
-            page,
-            subpage,
-            colouredValue,
-            momentarySwValue,
-            operationalModeValue,
-            form,
-            callback
-          );
+          var proceedAddressNow = function () {
+            self.addressNow(
+              instance,
+              port,
+              actuator,
+              minv,
+              maxv,
+              labelValue,
+              sensitivityValue,
+              tempoValue,
+              dividerValue,
+              dividerOptions,
+              page,
+              subpage,
+              colouredValue,
+              momentarySwValue,
+              operationalModeValue,
+              form,
+              callback
+            )
+          }
+
+          var displacedKey = null
+          if (actuator.uri && startsWith(actuator.uri, deviceOption) && ADDRESSING_PAGES > 0) {
+            var existingOnAct = self.addressingsByActuator[actuator.uri] || []
+            for (var dIdx = 0; dIdx < existingOnAct.length; dIdx++) {
+              var candKey = existingOnAct[dIdx]
+              if (candKey === instanceAndSymbol) continue
+              var candData = self.addressingsData[candKey]
+              if (candData && String(candData.page) === String(page) &&
+                  (candData.subpage == null || String(candData.subpage) === String(subpage))) {
+                displacedKey = candKey
+                break
+              }
+            }
+          }
+
+          if (displacedKey) {
+            var displacedData = self.addressingsData[displacedKey] || {}
+            var dSep = getInstanceSymbol(displacedKey)
+            options.address(displacedKey, {
+              uri: kNullAddressURI,
+              label: displacedData.label || '---',
+              minimum: displacedData.minimum || 0,
+              maximum: displacedData.maximum || 1,
+              value: displacedData.minimum || 0,
+              steps: displacedData.steps || 33,
+            }, function (ok) {
+              if (!ok) {
+                console.log("Failed to unassign displaced binding " + displacedKey)
+                return
+              }
+              self.removeHardwareMappping(displacedKey)
+              options.setEnabled(dSep[0], dSep[1], true)
+              proceedAddressNow()
+            })
+          } else {
+            proceedAddressNow()
+          }
         }
     }
 
@@ -2180,6 +2232,57 @@ function HardwareManager(options) {
         }
         // disable this control if needed
         options.setEnabled(instance, portSymbol, false, feedback, true, momentary)
+    }
+
+    // Atomically synchronize client HMI mapping state after /pedalboard/bindings/apply
+    this.syncHmiMappings = function (bindings) {
+        var oldHmiKeys = []
+        for (var key in self.addressingsByPortSymbol) {
+            var uri = self.addressingsByPortSymbol[key]
+            if (uri && startsWith(uri, deviceOption)) {
+                oldHmiKeys.push(key)
+            }
+        }
+
+        var newByKey = {}
+        for (var i = 0; i < bindings.length; i++) {
+            newByKey[bindings[i].key] = bindings[i]
+        }
+
+        // Remove all old HMI mappings and re-enable any controls no longer bound
+        for (var j = 0; j < oldHmiKeys.length; j++) {
+            var oldKey = oldHmiKeys[j]
+            self.removeHardwareMappping(oldKey)
+            if (!newByKey[oldKey]) {
+                var sep = getInstanceSymbol(oldKey)
+                options.setEnabled(sep[0], sep[1], true)
+            }
+        }
+
+        // Register all new HMI mappings
+        for (var k = 0; k < bindings.length; k++) {
+            var b = bindings[k]
+            if (!self.addressingsByActuator[b.uri]) {
+                self.addressingsByActuator[b.uri] = []
+            }
+            self.addHardwareMapping(
+                b.instance,
+                b.symbol,
+                b.uri,
+                b.label,
+                b.minimum,
+                b.maximum,
+                b.steps,
+                b.tempo,
+                b.dividers,
+                b.page,
+                b.subpage,
+                b.group,
+                b.feedback,
+                b.coloured,
+                b.momentary
+            )
+        }
     }
 
     this.addCvMapping = function (instance, portSymbol, actuator_uri,

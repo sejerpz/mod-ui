@@ -692,9 +692,9 @@ class Addressings(object):
                 send_hw_map = True
                 if addr.get('group') is not None:
                     addr_uri = group
-                    group_mapping = {'uri': group, 'page': addr.get('page')}
+                    group_mapping = {'uri': group, 'page': addr.get('page'), 'subpage': addr.get('subpage')}
                     if group_mapping not in group_mappings:
-                        group_mappings.append({'uri': group, 'page': addr.get('page')})
+                        group_mappings.append(group_mapping)
                         send_hw_map = False # Register harware group mapping only once
                 if addr.get('group') is None or send_hw_map:
                     instance = instances.get(addr['instance_id'], None)
