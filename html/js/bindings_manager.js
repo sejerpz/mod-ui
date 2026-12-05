@@ -625,58 +625,72 @@ function BindingsManager(options) {
                 grpEl.append(hdr)
 
                 if (!collapsed) {
-                    // Show this plugin's HMI Display Widgets at the top of its expanded group (draggable onto any subpage!)
+                    // Show this plugin's HMI Display Widgets in their own clearly separated subsection
                     var pluginDecls = (widgetInfo.available || []).filter(function (w) { return w.instance === grp.id })
+                    var visibleDecls = []
                     for (var wdIdx = 0; wdIdx < pluginDecls.length; wdIdx++) {
-                        ;(function (wDecl) {
-                            var placedList = (state.widgets || []).filter(function (pw) {
-                                return pw.instance === wDecl.instance && pw.symbol === wDecl.symbol
-                            })
-                            if (unboundOnly && placedList.length > 0) return
-                            if (q && !pluginMatch && (wDecl.name || wDecl.symbol).toLowerCase().indexOf(q) < 0) return
+                        var wd = pluginDecls[wdIdx]
+                        var pListW = (state.widgets || []).filter(function (pw) {
+                            return pw.instance === wd.instance && pw.symbol === wd.symbol
+                        })
+                        if (unboundOnly && pListW.length > 0) continue
+                        if (q && !pluginMatch && (wd.name || wd.symbol).toLowerCase().indexOf(q) < 0) continue
+                        visibleDecls.push({ decl: wd, placedList: pListW })
+                    }
 
-                            var wRow = $('<div class="bm-param-row bm-widget-row" draggable="true"></div>')
-                            wRow.append('<span class="bm-grip">⋮⋮</span>')
-                            wRow.append($('<span class="bm-param-name"></span>').text(wDecl.name || wDecl.symbol)
-                                .attr('title', 'Drag onto any subpage to place display widget'))
-                            wRow.append('<span class="bm-param-kind display-kind">DISPLAY</span>')
+                    if (visibleDecls.length > 0) {
+                        grpEl.append($('<div class="bm-palette-subhead widgets"></div>')
+                            .html(SCREEN_SVG + '<span>Display Widgets</span>'))
 
-                            if (placedList.length > 0) {
-                                var firstP = placedList[0]
-                                var romans = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII']
-                                var locTxt = 'P' + (firstP.page + 1) + (firstP.subpage != null ? ('·' + (romans[firstP.subpage] || (firstP.subpage + 1))) : '')
-                                wRow.append($('<span class="bm-param-loc"></span>').text(locTxt)
-                                    .attr('title', 'Click to edit this display screen')
-                                    .click(function (e) {
-                                        e.stopPropagation()
-                                        selectedKey = null
-                                        selectedDisplay = { page: firstP.page, subpage: firstP.subpage != null ? firstP.subpage : 0 }
-                                        render()
-                                    }))
-                            }
+                        for (var vwIdx = 0; vwIdx < visibleDecls.length; vwIdx++) {
+                            ;(function (itemW) {
+                                var wDecl = itemW.decl
+                                var placedList = itemW.placedList
+                                var wRow = $('<div class="bm-param-row bm-widget-row" draggable="true"></div>')
+                                wRow.append('<span class="bm-grip">⋮⋮</span>')
+                                wRow.append($('<span class="bm-widget-row-icon"></span>').html(SCREEN_SVG))
+                                wRow.append($('<span class="bm-param-name"></span>').text(wDecl.name || wDecl.symbol)
+                                    .attr('title', 'Drag onto any subpage to place display widget on the OLED screen'))
 
-                            wRow[0].addEventListener('dragstart', function (e) {
-                                closeFloating()
-                                dragPayload = { kind: 'widget-decl', widget: wDecl }
-                                e.dataTransfer.effectAllowed = 'move'
-                                try { e.dataTransfer.setData('text/plain', 'widget:' + wDecl.instance + ':' + wDecl.symbol) } catch (err) {}
-                            })
-                            wRow[0].addEventListener('dragend', clearDragHighlights)
-
-                            wRow.click(function () {
                                 if (placedList.length > 0) {
-                                    selectedKey = null
-                                    selectedDisplay = { page: placedList[0].page, subpage: placedList[0].subpage != null ? placedList[0].subpage : 0 }
-                                    render()
-                                } else {
-                                    selectedKey = null
-                                    selectedDisplay = { page: 0, subpage: 0 }
-                                    render()
+                                    var firstP = placedList[0]
+                                    var romans = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII']
+                                    var locTxt = 'P' + (firstP.page + 1) + (firstP.subpage != null ? ('·' + (romans[firstP.subpage] || (firstP.subpage + 1))) : '')
+                                    wRow.append($('<span class="bm-param-loc"></span>').text(locTxt)
+                                        .attr('title', 'Click to edit this display screen')
+                                        .click(function (e) {
+                                            e.stopPropagation()
+                                            selectedKey = null
+                                            selectedDisplay = { page: firstP.page, subpage: firstP.subpage != null ? firstP.subpage : 0 }
+                                            render()
+                                        }))
                                 }
-                            })
 
-                            grpEl.append(wRow)
-                        })(pluginDecls[wdIdx])
+                                wRow[0].addEventListener('dragstart', function (e) {
+                                    closeFloating()
+                                    dragPayload = { kind: 'widget-decl', widget: wDecl }
+                                    e.dataTransfer.effectAllowed = 'move'
+                                    try { e.dataTransfer.setData('text/plain', 'widget:' + wDecl.instance + ':' + wDecl.symbol) } catch (err) {}
+                                })
+                                wRow[0].addEventListener('dragend', clearDragHighlights)
+
+                                wRow.click(function () {
+                                    selectedKey = null
+                                    if (placedList.length > 0) {
+                                        selectedDisplay = { page: placedList[0].page, subpage: placedList[0].subpage != null ? placedList[0].subpage : 0 }
+                                    } else {
+                                        selectedDisplay = { page: 0, subpage: 0 }
+                                    }
+                                    render()
+                                })
+
+                                grpEl.append(wRow)
+                            })(visibleDecls[vwIdx])
+                        }
+
+                        if (matching.length > 0) {
+                            grpEl.append('<div class="bm-palette-subhead"><span>Parameters</span></div>')
+                        }
                     }
 
                     for (var m = 0; m < matching.length; m++) {
