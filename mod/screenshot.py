@@ -55,7 +55,9 @@ def generate_screenshot(bundle_path, callback):
     # one job at a time (ScreenshotGenerator), so a single file is enough
     jobfile = os.path.join(CACHE_DIR, 'screenshot-job.json')
     try:
+        jobstart = time.time()
         job = build_screenshot_job(bundle_path)
+        logging.info('[screenshot] job built in %.1f s', time.time() - jobstart)
         os.makedirs(CACHE_DIR, exist_ok=True)
         with open(jobfile, 'w') as fh:
             json.dump(job, fh)

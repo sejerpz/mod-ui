@@ -5360,7 +5360,13 @@ class Host(object):
         save_last_bank_and_pedalboard(0, bundlepath)
 
         def state_saved_cb(ok):
-            os_sync_async(lambda: callback(True, bundlepath, newTitle))
+            syncstart = time.time()
+
+            def synced_cb():
+                logging.info("[host] save: os.sync took %.1f s", time.time() - syncstart)
+                callback(True, bundlepath, newTitle)
+
+            os_sync_async(synced_cb)
 
         # ask host to save any needed extra state
         self.send_notmodified("state_save \"{}\"".format(bundlepath), state_saved_cb, datatype='boolean')
