@@ -36,7 +36,7 @@ except ImportError:
 from mod import (
     TextFileFlusher,
     get_hardware_descriptor, get_nearest_valid_scalepoint_value, get_unique_name,
-    read_file_contents, safe_json_load, normalize_for_hw, os_sync, symbolify
+    read_file_contents, safe_json_load, normalize_for_hw, os_sync, os_sync_async, symbolify
 )
 from mod.presets_metadata import PresetsMetadata
 from mod import preset_share
@@ -5360,8 +5360,7 @@ class Host(object):
         save_last_bank_and_pedalboard(0, bundlepath)
 
         def state_saved_cb(ok):
-            os_sync()
-            callback(True, bundlepath, newTitle)
+            os_sync_async(lambda: callback(True, bundlepath, newTitle))
 
         # ask host to save any needed extra state
         self.send_notmodified("state_save \"{}\"".format(bundlepath), state_saved_cb, datatype='boolean')

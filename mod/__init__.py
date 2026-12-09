@@ -7,6 +7,7 @@ import sys
 import re
 import json
 import shutil
+import threading
 
 from datetime import datetime
 from functools import wraps
@@ -46,6 +47,19 @@ def json_handler(obj):
 def os_sync():
     if not WINDOWS:
         os.sync()
+
+
+# os.sync() can take many seconds with a lot of dirty data (big pedalboard state, slow storage):
+# run it in a thread so the ioloop keeps serving the HMI and the web clients meanwhile
+def os_sync_async(callback):
+    from tornado.ioloop import IOLoop
+    ioloop = IOLoop.instance()
+
+    def sync_thread():
+        os_sync()
+        ioloop.add_callback(callback)
+
+    threading.Thread(target=sync_thread, daemon=True).start()
 
 
 def check_environment():
