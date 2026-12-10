@@ -6286,7 +6286,7 @@ void reset_get_all_pedalboards_cache(int ptype)
         _get_pedals_mini_ret = nullptr;
     }
 
-    if (ptype == kPedalboardInfoUserOnly || ptype == kPedalboardInfoBoth)
+    if (ptype == kPedalboardInfoFactoryOnly || ptype == kPedalboardInfoBoth)
     {
         _clear_pedalboards(FACTORYINFO);
         FACTORYINFO = nullptr;
