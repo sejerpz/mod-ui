@@ -4043,11 +4043,8 @@ static void _clear_pedalboard_info(PedalboardInfo& info)
 
 // --------------------------------------------------------------------------------------------------------
 
-static void _clear_pedalboards(const PedalboardInfo_Mini** const pedalboards)
+static void _clear_pedalboards_entries(const PedalboardInfo_Mini** const pedalboards)
 {
-    if (pedalboards == nullptr)
-        return;
-
     const PedalboardInfo_Mini* info;
 
     for (int i=0;; ++i)
@@ -4062,7 +4059,16 @@ static void _clear_pedalboards(const PedalboardInfo_Mini** const pedalboards)
             free((void*)info->title);
 
         delete info;
+        pedalboards[i] = nullptr;
     }
+}
+
+static void _clear_pedalboards(const PedalboardInfo_Mini** const pedalboards)
+{
+    if (pedalboards == nullptr)
+        return;
+
+    _clear_pedalboards_entries(pedalboards);
 
     delete[] pedalboards;
 }
@@ -5041,6 +5047,51 @@ const PedalboardInfo_Mini* const* get_all_pedalboards(const int ptype)
     }
 
     return nullptr;
+}
+
+const PedalboardInfo_Mini* get_pedalboard_info_mini(const char* const bundle)
+{
+    static const PedalboardInfo_Mini* ret[2] = { nullptr, nullptr };
+
+    _clear_pedalboards_entries(ret);
+
+    size_t bundlepathsize;
+    const char* const bundlepath = _get_safe_bundlepath(bundle, bundlepathsize);
+
+    if (bundlepath == nullptr)
+        return nullptr;
+
+    LilvWorld* const w = lilv_world_new();
+
+    LilvNode* const b = lilv_new_file_uri(w, nullptr, bundlepath);
+    lilv_world_load_bundle(w, b);
+    lilv_node_free(b);
+
+    const LilvPlugins* const plugins = lilv_world_get_all_plugins(w);
+
+    if (lilv_plugins_size(plugins) == 1)
+    {
+        LilvNode* const versiontypenode = lilv_new_uri(w, LILV_NS_MODPEDAL "version");
+        LilvNode* const rdftypenode = lilv_new_uri(w, LILV_NS_RDF "type");
+        LilvNode* const ingenblocknode = lilv_new_uri(w, LILV_NS_INGEN "block");
+        LilvNode* const lv2protonode = lilv_new_uri(w, LILV_NS_LV2 "prototype");
+
+        LILV_FOREACH(plugins, itpls, plugins)
+        {
+            ret[0] = _get_pedalboard_info_mini(w, lilv_plugins_get(plugins, itpls),
+                                               versiontypenode, rdftypenode, ingenblocknode, lv2protonode,
+                                               kPedalboardInfoUserOnly);
+            break;
+        }
+
+        lilv_free(versiontypenode);
+        lilv_free(rdftypenode);
+        lilv_free(ingenblocknode);
+        lilv_free(lv2protonode);
+    }
+
+    lilv_world_free(w);
+    return ret[0];
 }
 
 const char* const* get_broken_pedalboards(void)

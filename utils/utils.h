@@ -457,6 +457,10 @@ MOD_API void rescan_plugin_presets(const char* uri);
 // get all available pedalboards (ie, plugins with pedalboard type)
 MOD_API const PedalboardInfo_Mini* const* get_all_pedalboards(int ptype);
 
+// get the list info of a single user pedalboard, as get_all_pedalboards gives it
+// NOTE: may return null
+MOD_API const PedalboardInfo_Mini* get_pedalboard_info_mini(const char* bundle);
+
 // get all currently "broken" pedalboards (ie, pedalboards which contain unavailable plugins)
 MOD_API const char* const* get_broken_pedalboards(void);
 

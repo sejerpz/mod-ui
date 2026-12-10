@@ -73,6 +73,7 @@ from modtools.utils import (
     get_all_pedalboards, get_all_user_pedalboard_names, get_broken_pedalboards, get_pedalboard_info,
     get_jack_buffer_size,
     has_pedalboard_cache, reset_get_all_pedalboards_cache, update_cached_pedalboard_version,
+    add_cached_pedalboard, remove_cached_pedalboard,
     get_jack_sample_rate, set_truebypass_value, set_process_name, reset_xruns
 )
 
@@ -248,10 +249,6 @@ def _reset_get_all_pedalboards_cache_with_refresh_1():
 def _reset_get_all_pedalboards_cache_with_refresh_2():
     get_all_pedalboards(kPedalboardInfoFactoryOnly)
     IOLoop.instance().add_callback(_reset_get_all_pedalboards_cache_with_refresh_1)
-
-def reset_get_all_pedalboards_cache_with_refresh(ptype):
-    reset_get_all_pedalboards_cache(ptype)
-    IOLoop.instance().add_callback(_reset_get_all_pedalboards_cache_with_refresh_2)
 
 class TimelessRequestHandler(web.RequestHandler):
     def compute_etag(self):
@@ -1679,8 +1676,9 @@ class PedalboardSave(JsonRequestHandler):
 
         bundlepath, newTitle = SESSION.web_save_pedalboard(title, asNew, saved_cb)
 
+        # scanning all the pedalboards again blocks the ioloop for many seconds when there are lots of them
         if newTitle:
-            reset_get_all_pedalboards_cache_with_refresh(kPedalboardInfoUserOnly)
+            add_cached_pedalboard(bundlepath)
         else:
             update_cached_pedalboard_version(bundlepath)
 
@@ -1963,7 +1961,7 @@ class PedalboardFactoryCopy(JsonRequestHandler):
         # this is surely not the best way to do this, but it is the fastest
         os.system('sed -i -e \'s/doap:name "%s"/doap:name "%s"/\' %s/*.ttl' % (title, newtitle, newbundlepath))
 
-        reset_get_all_pedalboards_cache_with_refresh(kPedalboardInfoUserOnly)
+        add_cached_pedalboard(newbundlepath)
 
         pedalboard = get_pedalboard_info(newbundlepath)
         pedalboard['bundlepath'] = newbundlepath
@@ -1985,7 +1983,7 @@ class PedalboardRemove(JsonRequestHandler):
 
         shutil.rmtree(bundlepath)
         remove_pedalboard_from_banks(bundlepath)
-        reset_get_all_pedalboards_cache_with_refresh(kPedalboardInfoUserOnly)
+        remove_cached_pedalboard(bundlepath)
         self.write(True)
 
 class PedalboardImage(TimelessStaticFileHandler):

@@ -649,6 +649,9 @@ utils.rescan_plugin_presets.restype  = None
 utils.get_all_pedalboards.argtypes = (c_int,)
 utils.get_all_pedalboards.restype  = POINTER(POINTER(PedalboardInfo_Mini))
 
+utils.get_pedalboard_info_mini.argtypes = (c_char_p,)
+utils.get_pedalboard_info_mini.restype  = POINTER(PedalboardInfo_Mini)
+
 utils.get_broken_pedalboards.argtypes = None
 utils.get_broken_pedalboards.restype  = POINTER(c_char_p)
 
@@ -938,6 +941,35 @@ def update_cached_pedalboard_version(bundle):
             _allpedalboards = None
             return
     print("ERROR: update_cached_pedalboard_version() failed", bundle)
+
+# handy function to add a new user pedalboard to the cache, instead of scanning all of them again
+def add_cached_pedalboard(bundle):
+    global _allpedalboards
+    global _alluserpedalboards
+    if _alluserpedalboards is None:
+        return
+    info = utils.get_pedalboard_info_mini(bundle.encode("utf-8"))
+    if not info:
+        reset_get_all_pedalboards_cache(kPedalboardInfoUserOnly)
+        return
+    pb = structToDict(info.contents)
+    pbs = [p for p in _alluserpedalboards if p['bundle'] != pb['bundle']]
+    ntitle = get_unique_name(pb['title'], tuple(p['title'] for p in pbs))
+    if ntitle is not None:
+        pb['title'] = ntitle
+    pbs.append(pb)
+    _alluserpedalboards = pbs
+    _allpedalboards = None
+
+# handy function to drop a removed user pedalboard from the cache
+def remove_cached_pedalboard(bundle):
+    global _allpedalboards
+    global _alluserpedalboards
+    if _alluserpedalboards is None:
+        return
+    bundle = os.path.abspath(bundle)
+    _alluserpedalboards = [p for p in _alluserpedalboards if os.path.abspath(p['bundle']) != bundle]
+    _allpedalboards = None
 
 # handy function to get only the names from all user pedalboards
 def get_all_user_pedalboard_names():
