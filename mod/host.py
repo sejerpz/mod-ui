@@ -5360,10 +5360,8 @@ class Host(object):
         save_last_bank_and_pedalboard(0, bundlepath)
 
         def state_saved_cb(ok):
-            syncstart = time.time()
-
-            def synced_cb():
-                logging.info("[host] save: os.sync took %.1f s", time.time() - syncstart)
+            def synced_cb(synctime):
+                logging.info("[host] save: os.sync took %.1f s", synctime)
                 callback(True, bundlepath, newTitle)
 
             os_sync_async(synced_cb)

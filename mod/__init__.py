@@ -8,6 +8,7 @@ import re
 import json
 import shutil
 import threading
+import time
 
 from datetime import datetime
 from functools import wraps
@@ -55,9 +56,11 @@ def os_sync_async(callback):
     from tornado.ioloop import IOLoop
     ioloop = IOLoop.instance()
 
+    # the callback gets how long os.sync took, measured here: the ioloop may run it much later
     def sync_thread():
+        start = time.time()
         os_sync()
-        ioloop.add_callback(callback)
+        ioloop.add_callback(callback, time.time() - start)
 
     threading.Thread(target=sync_thread, daemon=True).start()
 
